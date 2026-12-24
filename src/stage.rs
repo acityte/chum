@@ -46,7 +46,7 @@ use crate::sprite::Sprite;
 use crate::swim::Swim;
 
 /// Where the mouth is in the shark drawing, as a share of its width and height.
-const MOUTH: [f32; 2] = [0.92, 0.55];
+const MOUTH: [f32; 2] = [0.855, 0.67];
 /// How far the tail sways, in pixels of the drawing.
 const SWAY: f32 = 3.0;
 
@@ -392,7 +392,7 @@ unsafe fn load(context: &ID2D1DeviceContext, sprite: &Sprite) -> Result<ID2D1Bit
 mod tests {
     use super::*;
 
-    const SIZE: [f32; 2] = [54.0, 30.0];
+    const SIZE: [f32; 2] = [65.0, 36.0];
 
     /// Where a point of the drawing lands on the screen.
     fn land(swim: &Swim, [x, y]: [f32; 2]) -> [f32; 2] {
@@ -402,7 +402,7 @@ mod tests {
 
     #[test]
     fn body_trails_behind_the_mouth_with_the_fin_up() {
-        let [tail, fin] = [[0.0, 16.0], [28.0, 0.0]];
+        let [tail, fin] = [[0.0, 20.0], [30.0, 0.0]];
         for (target, tail_side) in [([4000.0, 500.0], -1.0), ([-4000.0, 500.0], 1.0)] {
             let mut swim = Swim::new([500.0, 500.0]);
             for _ in 0..130 {
@@ -424,6 +424,6 @@ mod tests {
         for _ in 0..130 {
             swim.step([500.0, 4000.0], 1.0 / 260.0);
         }
-        assert!(land(&swim, [0.0, 16.0])[1] < swim.mouth[1] - 200.0);
+        assert!(land(&swim, [0.0, 20.0])[1] < swim.mouth[1] - 200.0);
     }
 }

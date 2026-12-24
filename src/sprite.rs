@@ -14,13 +14,18 @@ pub fn shark() -> Sprite {
 
 fn color(letter: char) -> Option<[u8; 3]> {
     Some(match letter {
-        'o' | 'd' => [19, 26, 46],
-        'b' => [74, 108, 148],
-        'm' => [58, 88, 128],
-        'l' => [122, 160, 196],
-        'w' => [232, 240, 244],
-        's' => [186, 204, 216],
-        'r' => [150, 34, 52],
+        // Outline, then the blues from dark to light.
+        'o' => [20, 24, 43],
+        'k' => [41, 78, 112],
+        'm' => [58, 111, 150],
+        'b' => [79, 143, 184],
+        'l' => [123, 188, 217],
+        // Belly and its shade.
+        'w' => [243, 246, 243],
+        's' => [190, 206, 216],
+        // Mouth, gums and teeth.
+        'r' => [110, 28, 48],
+        'p' => [236, 130, 142],
         't' => [255, 255, 255],
         _ => return None,
     })
@@ -69,7 +74,7 @@ mod tests {
     fn letters_become_pixels() {
         let sprite = parse(".r\nw.\n").unwrap();
         assert_eq!((sprite.width, sprite.height), (2, 2));
-        assert_eq!(sprite.pixels[0..8], [0, 0, 0, 0, 52, 34, 150, 255]);
+        assert_eq!(sprite.pixels[0..8], [0, 0, 0, 0, 48, 28, 110, 255]);
     }
 
     #[test]
