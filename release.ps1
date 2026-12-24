@@ -1,4 +1,5 @@
-# Builds the file for a release and its hash into target\dist. Publishes nothing.
+# Builds the installer, a zip without an installer, and their hashes into target\dist.
+# Needs Rust, PowerShell 7 and Inno Setup 6. Publishes nothing.
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -20,11 +21,31 @@ try {
     $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("$PSScriptRoot\$file"))
     if ($text.Contains($env:USERNAME, 'OrdinalIgnoreCase')) { throw 'The program contains your user name.' }
 
-    New-Item -ItemType Directory -Force target\dist | Out-Null
-    Copy-Item $file target\dist\Chum.exe
-    $hash = (Get-FileHash target\dist\Chum.exe).Hash.ToLower()
-    "$hash  Chum.exe" | Set-Content target\dist\SHA256.txt
-    "target\dist\Chum.exe  version $((Get-Item target\dist\Chum.exe).VersionInfo.ProductVersion)  $hash"
+    $packages = (cargo metadata --format-version 1 --locked | ConvertFrom-Json).packages
+    $version = ($packages | Where-Object name -eq 'chum').version
+    $windows = Split-Path ($packages | Where-Object name -eq 'windows').manifest_path
+
+    # The licenses of everything that is inside the program.
+    $folder = "$PSScriptRoot\target\release-build\Chum"
+    Remove-Item $folder -Recurse -Force -ErrorAction Ignore
+    New-Item -ItemType Directory "$folder\licenses", target\dist -Force | Out-Null
+    Copy-Item LICENSE "$folder\licenses\Chum.txt"
+    Copy-Item "$windows\license-mit" "$folder\licenses\windows-rs.txt"
+    Copy-Item "$(rustc --print sysroot)\share\doc\rust\COPYRIGHT-library.html" "$folder\licenses\Rust.html"
+    Copy-Item $file "$folder\Chum.exe"
+
+    $inno = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" |
+        Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $inno) { throw 'Install Inno Setup first: winget install JRSoftware.InnoSetup' }
+    & $inno /Qp "/DVersion=$version" "/DProgram=$folder\Chum.exe" "/DLicenses=$folder\licenses" `
+        "/DOut=$PSScriptRoot\target\dist" installer\chum.iss
+    if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed.' }
+    Compress-Archive $folder "target\dist\Chum-$version-portable.zip" -Force
+
+    $names = "ChumSetup-$version.exe", "Chum-$version-portable.zip"
+    $lines = $names | ForEach-Object { "$((Get-FileHash "target\dist\$_").Hash.ToLower())  $_" }
+    $lines | Set-Content target\dist\SHA256.txt
+    $lines
 } finally {
     Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction Ignore
     Pop-Location

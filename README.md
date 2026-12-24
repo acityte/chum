@@ -1,31 +1,40 @@
 # Chum
 
+[![Latest release](https://img.shields.io/github/v/release/acityte/chum)](https://github.com/acityte/chum/releases/latest)
+[![License: MIT](https://img.shields.io/github/license/acityte/chum)](LICENSE)
+
 Chum is a small Windows game played on top of the desktop. Every open program is a pixel fish, sized by the memory it uses. The player is the shark, and eating a fish closes its program.
 
-![A shark swims over a desktop with three windows. It eats a small fish, then a whale much bigger than itself, and spits out the bones](docs/demo.gif)
+![An ocean floods a desktop with three windows. A shark eats a small fish, then a whale much bigger than itself, and spits out the bones](docs/demo.gif)
 
-The recording shows practice mode, which uses made-up programs.
+The recording shows practice mode, which uses made-up programs, and the optional ocean. Without the ocean, the fish swim over the open windows.
 
 ## Features
 
 - Six kinds of fish, from a minnow (under 100 MB) to a whale (2 GB and more)
 - Practice mode, which closes nothing and is on at the first start
-- An ocean that floods the desktop, for a scene without the windows behind it
+- An optional ocean that floods the desktop, with kelp, corals and a shipwreck
 - A polite close first: programs can ask to save, and nothing is forced without a warning
 - A list of programs that can never be eaten, such as Windows, antivirus and anti-cheat software
-- One file, with no installer, no account and no internet connection
+- No account and no internet connection
 
 ## Installation
 
-Download `Chum.exe` from the [latest release](https://github.com/acityte/chum/releases/latest) and run it. Administrator rights are not required. To remove Chum, quit it and delete the file and the folder `%LOCALAPPDATA%\Chum`.
+Download `ChumSetup` from the [latest release](https://github.com/acityte/chum/releases/latest) and run it. Administrator rights are not required. Uninstalling Chum also removes its settings.
+
+The release also contains a portable zip, which needs no installation. To remove the portable version, quit Chum and delete its folder and `%LOCALAPPDATA%\Chum`.
 
 **Requirements:** 64-bit Windows and a graphics card. Chum is developed and tested on Windows 11. Windows 10 has not been tested.
 
-**Security warning:** the file is not signed, so Windows may display "Windows protected your PC". Select **More info**, then **Run anyway**. Smart App Control may block Chum entirely if it is turned on. Antivirus software may also be suspicious of a program that closes other programs. The SHA-256 hash of the file is listed with each release.
+**Security warning:** the installer and the program are not signed, so Windows may display "Windows protected your PC". Select **More info**, then **Run anyway**. Smart App Control may block Chum entirely if it is turned on. Antivirus software may also be suspicious of a program that closes other programs. The SHA-256 hashes are listed with each release.
+
+Chum does not update itself. New versions are published on the [releases page](https://github.com/acityte/chum/releases).
 
 ## Usage
 
 Move the mouse to swim and click a fish to bite it. Chum plays on the screen that has the mouse when it opens.
+
+The ocean hides the windows behind the fish, including a question that a program asks inside its own window. Press `O` to drain it and see them.
 
 | Key | Action |
 | --- | --- |
@@ -61,10 +70,10 @@ The list of security software is based on names and cannot be complete. File Exp
 
 Measured on a laptop with an RTX 4070 and a 2560 x 1440 screen at 260 Hz.
 
-| | Open | Hidden |
-| --- | --- | --- |
-| Memory | about 70 MB | about 25 MB |
-| Processor | about 13% of one core | none |
+| | Open | With the ocean | Hidden |
+| --- | --- | --- | --- |
+| Memory | about 70 MB | about 75 MB | about 25 MB |
+| Processor | about 13% of one core | about 15% of one core | none |
 
 ## Privacy
 
@@ -72,16 +81,22 @@ Chum reads the names, windows and memory use of open programs to draw the fish. 
 
 ## Building from source
 
-Chum is written in Rust and needs the MSVC toolchain and the Windows SDK.
+Building requires [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
 
 ```
+git clone https://github.com/acityte/chum
+cd chum
 cargo run --release
 ```
 
-`pwsh -File check.ps1` runs the formatter, the linter and the tests. The tests close only dummy programs that they start themselves. `pwsh -File release.ps1` builds the file for a release.
+`pwsh -File check.ps1` runs the formatter, the linter and the tests. The tests close only dummy programs that they start themselves. To build the installer and the zip, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `pwsh -File release.ps1`.
 
 The closing of programs is limited to one file, [src/bite.rs](src/bite.rs).
 
+## Status
+
+Chum is in early development and has only been tested on Windows 11. Please report problems in the [issue tracker](https://github.com/acityte/chum/issues).
+
 ## License
 
-[MIT](LICENSE)
+Chum is released under the [MIT License](LICENSE).
