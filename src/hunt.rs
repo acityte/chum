@@ -32,8 +32,12 @@ enum Phase {
 pub enum Cue {
     /// The mouth is open: is there a fish in it?
     Reach,
+    /// The teeth met in the water.
+    Miss,
     /// The teeth went through the fish again.
     Bite,
+    /// The teeth meet while it chews.
+    Chew,
     /// All swallowed. Gulp or spit, if it is known which.
     Decide,
     /// No answer came.
@@ -63,12 +67,14 @@ impl Hunt {
         self.time = 0.0;
     }
 
-    /// The player clicked. Nothing happens with a full mouth.
-    pub fn lunge(&mut self) {
-        if self.phase == Phase::Rest {
+    /// The player clicked. Nothing happens with a full mouth. Says if it starts.
+    pub fn lunge(&mut self) -> bool {
+        let rests = self.phase == Phase::Rest;
+        if rests {
             [self.done, self.needed] = [0, 0];
             self.go(Phase::Lunge);
         }
+        rests
     }
 
     /// There is a fish in the mouth, and it takes this many bites.
@@ -86,10 +92,14 @@ impl Hunt {
     }
 
     pub fn step(&mut self, seconds: f32) -> Option<Cue> {
+        let jaw = self.jaw();
         self.time += seconds;
         match self.phase {
             Phase::Rest => {}
-            Phase::Lunge if self.time > LUNGE => self.go(Phase::Snap),
+            Phase::Lunge if self.time > LUNGE => {
+                self.go(Phase::Snap);
+                return Some(Cue::Miss);
+            }
             Phase::Lunge if self.time > OPENING => return Some(Cue::Reach),
             Phase::Lunge => {}
             Phase::Snap if self.time > SNAP => self.go(if self.needed == 0 {
@@ -106,6 +116,7 @@ impl Hunt {
                 return Some(Cue::Bite);
             }
             Phase::Reopen => {}
+            Phase::Chew if jaw > self.jaw() => return Some(Cue::Chew),
             Phase::Chew if self.time > GIVE_UP => return Some(Cue::GiveUp),
             Phase::Chew if self.time > CHEW => return Some(Cue::Decide),
             Phase::Chew => {}
@@ -179,7 +190,10 @@ mod tests {
         until(&mut hunt, Cue::Reach);
         assert_eq!(hunt.jaw(), 3);
         for _ in 0..200 {
-            assert!(matches!(hunt.step(FRAME), None | Some(Cue::Reach)));
+            assert!(matches!(
+                hunt.step(FRAME),
+                None | Some(Cue::Reach | Cue::Miss)
+            ));
         }
         assert_eq!(hunt.phase, Phase::Rest);
         assert_eq!(hunt.jaw(), 0);

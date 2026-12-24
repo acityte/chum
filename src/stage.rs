@@ -58,6 +58,20 @@ const FORMAT: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT {
 /// Colors behind text.
 const PLATE: [f32; 3] = [0.075, 0.1, 0.18];
 const WARNING: [f32; 3] = [0.62, 0.12, 0.17];
+const PRACTICE: [f32; 3] = [0.05, 0.36, 0.36];
+/// Colors of text.
+const TEXT: [f32; 3] = [0.91, 0.94, 0.96];
+const SOFT: [f32; 3] = [0.70, 0.80, 0.87];
+
+/// The score card.
+pub struct Card {
+    pub title: &'static str,
+    pub number: String,
+    pub details: String,
+    /// Right after a meal the number lights up, from 1 to 0.
+    pub flash: f32,
+    pub practice: bool,
+}
 
 /// Everything in one frame, from back to front.
 pub struct Scene<'a> {
@@ -70,6 +84,9 @@ pub struct Scene<'a> {
     pub hint: Option<(&'a str, f32)>,
     /// A warning at the top. It takes the place of the hint.
     pub warning: Option<&'a str>,
+    pub card: Option<Card>,
+    /// A number that rises from a meal, its place, and how solid it is.
+    pub pop: Option<(&'a str, [f32; 2], f32)>,
 }
 
 pub struct Stage {
@@ -81,6 +98,7 @@ pub struct Stage {
     /// The columns of everything that swims.
     strips: ID2D1SpriteBatch,
     brush: ID2D1SolidColorBrush,
+    huge: Tags,
     big: Tags,
     small: Tags,
     ready: FrameReady,
@@ -164,6 +182,7 @@ impl Stage {
             let brush = context.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
             let scale = (height as f32 / 288.0).round().max(2.0);
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let huge = Tags::new(&write, scale * 9.0)?;
             let big = Tags::new(&write, scale * 4.0)?;
             let small = Tags::new(&write, scale * 3.0)?;
 
@@ -180,6 +199,7 @@ impl Stage {
                 sheet,
                 strips,
                 brush,
+                huge,
                 big,
                 small,
                 ready,
@@ -225,6 +245,12 @@ impl Stage {
             self.draw_strips(fish.start, fish.end);
             for speck in scene.specks {
                 self.draw_speck(speck);
+            }
+            if let Some(card) = &scene.card {
+                self.draw_card(card)?;
+            }
+            if let Some((text, at, opacity)) = scene.pop {
+                self.draw_tag(text, &self.big, at, PLATE, opacity)?;
             }
             let top = [self.size[0] / 2.0, self.scale * 12.0];
             if let Some(warning) = scene.warning {
@@ -353,18 +379,63 @@ impl Stage {
                 },
                 &self.brush,
             );
-            self.brush.SetColor(&D2D1_COLOR_F {
-                r: 0.91,
-                g: 0.94,
-                b: 0.96,
-                a: opacity,
-            });
+            self.draw_text(&layout, [left, top], TEXT, opacity);
+        }
+        Ok(())
+    }
+
+    unsafe fn draw_text(
+        &self,
+        layout: &IDWriteTextLayout,
+        [x, y]: [f32; 2],
+        [r, g, b]: [f32; 3],
+        a: f32,
+    ) {
+        unsafe {
+            self.brush.SetColor(&D2D1_COLOR_F { r, g, b, a });
             self.context.DrawTextLayout(
-                Vector2 { x: left, y: top },
-                &layout,
+                Vector2 { x, y },
+                layout,
                 &self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
+        }
+    }
+
+    /// The score, in the lower left corner.
+    unsafe fn draw_card(&self, card: &Card) -> Result<()> {
+        let gold = |from: f32, to: f32| from + (to - from) * card.flash;
+        let number = [gold(0.91, 1.0), gold(0.94, 0.80), gold(0.96, 0.30)];
+        let lines = [
+            (self.small.get(card.title)?, SOFT),
+            (self.huge.get(&card.number)?, number),
+            (self.small.get(&card.details)?, SOFT),
+        ];
+        let edge = self.scale * 3.0;
+        let width = lines
+            .iter()
+            .map(|(tag, _)| tag.size[0])
+            .fold(self.scale * 40.0, f32::max);
+        let height: f32 = lines.iter().map(|(tag, _)| tag.size[1]).sum();
+        let left = self.scale * 5.0;
+        let mut top = (self.size[1] - self.scale * 5.0 - height - 2.0 * edge).round();
+        unsafe {
+            let [r, g, b] = if card.practice { PRACTICE } else { PLATE };
+            self.brush.SetColor(&D2D1_COLOR_F { r, g, b, a: 0.92 });
+            self.context.FillRectangle(
+                &D2D_RECT_F {
+                    left,
+                    top,
+                    right: (left + width + 2.0 * edge).round(),
+                    bottom: (top + height + 2.0 * edge).round(),
+                },
+                &self.brush,
+            );
+            top += edge;
+            for (tag, color) in lines {
+                self.draw_text(&tag.layout, [left + edge, top.round()], color, 1.0);
+                top += tag.size[1];
+            }
         }
         Ok(())
     }

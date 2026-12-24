@@ -5,6 +5,7 @@ use std::f32::consts::{PI, TAU};
 
 use crate::bite::Prey;
 use crate::programs::{Id, Program};
+use crate::score::amount;
 use crate::sprite::{self, Kind, Shape, Species};
 use crate::swim::ease;
 
@@ -60,7 +61,8 @@ pub enum Catch {
 
 pub struct Fish {
     id: Id,
-    name: String,
+    pub name: String,
+    pub memory: u64,
     label: String,
     /// Shown in place of the label.
     note: Option<String>,
@@ -175,6 +177,7 @@ impl Tank {
                 Some(fish) => {
                     fish.kind = kind(program.memory, Some(fish.kind));
                     fish.label = label;
+                    fish.memory = program.memory;
                 }
                 None => self.add(program, label),
             }
@@ -197,6 +200,7 @@ impl Tank {
         self.fish.push(Fish {
             id: program.id,
             name: short(&program.name),
+            memory: program.memory,
             label,
             note: None,
             mood: Mood::Calm,
@@ -609,13 +613,10 @@ fn short(name: &str) -> String {
 
 fn label(program: &Program) -> String {
     let name = short(&program.name);
-    let megabytes = program.memory as f64 / MB as f64;
     if program.memory == 0 {
         name
-    } else if megabytes < 999.5 {
-        format!("{name}  {megabytes:.0} MB")
     } else {
-        format!("{name}  {:.1} GB", megabytes / 1024.0)
+        format!("{name}  {}", amount(program.memory as f64))
     }
 }
 

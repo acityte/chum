@@ -13,12 +13,16 @@ mod hunt;
 mod pace;
 mod pose;
 mod programs;
+mod score;
+mod sound;
 mod sprite;
 mod stage;
 mod swim;
 mod tank;
+mod water;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
@@ -34,8 +38,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, HOT_KEY_MODIFIERS, INPUT, INPUT_MOUSE, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
-    RegisterHotKey, SendInput, UnregisterHotKey, VK_ESCAPE, VK_F9, VK_Q,
+    GetAsyncKeyState, INPUT, INPUT_MOUSE, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+    SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_ESCAPE, VK_F9, VK_M, VK_P, VK_Q,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -48,16 +52,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
-use bite::{Jaws, News};
+use bite::News;
 use debris::Debris;
 use demo::{Demo, Mode};
 use hunt::{Cue, Hunt};
 use pace::Pace;
 use pose::Pose;
-use programs::Scanner;
-use stage::{Scene, Stage};
+use score::Score;
+use sound::{Sound, Speaker};
+use stage::{Card, Scene, Stage};
 use swim::Swim;
 use tank::{Catch, Tank};
+use water::Water;
 
 const CLASS: PCWSTR = w!("ChumGame");
 /// Sent by a second start of Chum: open the game that already runs.
@@ -65,9 +71,20 @@ const OPEN: u32 = WM_APP + 1;
 const HOTKEY_TOGGLE: i32 = 1;
 const HOTKEY_HIDE: i32 = 2;
 const HOTKEY_QUIT: i32 = 3;
+const HOTKEY_PRACTICE: i32 = 4;
+const HOTKEY_MUTE: i32 = 5;
+/// Keys that work while the game is open.
+const KEYS: [(i32, VIRTUAL_KEY); 4] = [
+    (HOTKEY_HIDE, VK_ESCAPE),
+    (HOTKEY_QUIT, VK_Q),
+    (HOTKEY_PRACTICE, VK_P),
+    (HOTKEY_MUTE, VK_M),
+];
 
 const HINT_TIME: f32 = 5.0;
 const HINT_FADE: f32 = 0.5;
+const NOTICE_TIME: f32 = 2.5;
+const VOLUME: f32 = 0.55;
 
 /// What the window was told. The window procedure only writes these down and the main
 /// loop acts on them, because Windows can call the procedure in the middle of other work.
@@ -76,6 +93,10 @@ enum Wish {
     Open,
     Toggle,
     Hide,
+    /// Practice on or off.
+    Practice,
+    /// Sound on or off.
+    Mute,
     /// The screens changed.
     Rebuild,
     Quit,
@@ -96,13 +117,37 @@ fn wish(wish: Wish) {
     });
 }
 
+/// What stays when the game hides, until Chum quits.
+#[derive(Default)]
+struct Session {
+    /// For tests: the one program to show and to bite.
+    only: Option<String>,
+    practice: bool,
+    muted: bool,
+    real_score: Score,
+    practice_score: Score,
+}
+
+impl Session {
+    fn score(&mut self) -> &mut Score {
+        if self.practice {
+            &mut self.practice_score
+        } else {
+            &mut self.real_score
+        }
+    }
+}
+
 struct Game {
+    session: Rc<RefCell<Session>>,
     stage: Stage,
     swim: Swim,
     tank: Tank,
-    /// Looks for open programs. The demo has a fixed set instead.
-    scanner: Option<Scanner>,
-    jaws: Jaws,
+    water: Water,
+    speaker: Option<Speaker>,
+    seed: u64,
+    /// A short text at the top, and the time it is there.
+    notice: Option<(&'static str, f32)>,
     hunt: Hunt,
     /// What came of the bite in the fish that is in the mouth.
     verdict: Option<News>,
@@ -121,7 +166,7 @@ struct Game {
 
 impl Game {
     /// Opens over the screen with the mouse on it.
-    fn open(window: HWND, demo: bool, only: Option<String>) -> Result<Self> {
+    fn open(window: HWND, demo: bool, session: Rc<RefCell<Session>>) -> Result<Self> {
         let opened = Instant::now();
         // A click from before does not count.
         CLICK.set(false);
@@ -165,17 +210,20 @@ impl Game {
             specks: &[],
             hint: None,
             warning: None,
+            card: None,
+            pop: None,
         })?;
         let seed = std::time::UNIX_EPOCH
             .elapsed()
             .map_or(1, |time| time.as_nanos() as u64);
-        let mut tank = Tank::new(sprite::species(), stage.size, stage.scale, seed);
+        let tank = Tank::new(sprite::species(), stage.size, stage.scale, seed);
         let debris = Debris::new(stage.scale, seed);
-        let scanner = if demo {
-            tank.update(&Demo::programs());
-            None
+        let water = if demo {
+            Water::demo()
+        } else if session.borrow().practice {
+            Water::practice()
         } else {
-            Some(Scanner::start(only.clone()))
+            Water::real(session.borrow().only.clone())
         };
         // SAFETY: the window belongs to this thread.
         unsafe {
@@ -183,8 +231,8 @@ impl Game {
             if !demo {
                 come_to_front(window);
                 // Windows can refuse to give us the keyboard. These keys work anyway.
-                for (id, key) in [(HOTKEY_HIDE, VK_ESCAPE), (HOTKEY_QUIT, VK_Q)] {
-                    let _ = RegisterHotKey(Some(window), id, HOT_KEY_MODIFIERS(0), key.0 as u32);
+                for (id, key) in KEYS {
+                    let _ = RegisterHotKey(Some(window), id, MOD_NOREPEAT, key.0 as u32);
                 }
             }
         }
@@ -192,8 +240,11 @@ impl Game {
             stage,
             swim,
             tank,
-            scanner,
-            jaws: Jaws::new(only),
+            water,
+            speaker: if demo { None } else { Speaker::new(seed) },
+            seed,
+            notice: None,
+            session,
             hunt: Hunt::new(),
             verdict: None,
             debris,
@@ -221,18 +272,66 @@ impl Game {
     fn close(self, window: HWND) {
         // SAFETY: the window belongs to this thread.
         unsafe {
-            for id in [HOTKEY_HIDE, HOTKEY_QUIT] {
+            for (id, _) in KEYS {
                 let _ = UnregisterHotKey(Some(window), id);
             }
             let _ = ShowWindow(window, SW_HIDE);
         }
     }
 
+    /// Switches between the real programs and made-up ones. Nothing is taken along:
+    /// a bite can't start in one and end in the other.
+    fn toggle_practice(&mut self) {
+        let practice = {
+            let mut session = self.session.borrow_mut();
+            session.practice = !session.practice;
+            session.practice
+        };
+        self.water = if practice {
+            Water::practice()
+        } else {
+            Water::real(self.session.borrow().only.clone())
+        };
+        self.tank = Tank::new(
+            sprite::species(),
+            self.stage.size,
+            self.stage.scale,
+            self.seed,
+        );
+        self.hunt = Hunt::new();
+        self.verdict = None;
+        self.say(if practice {
+            "Practice: these programs are made up, nothing closes"
+        } else {
+            "For real: bites close your programs"
+        });
+    }
+
+    fn toggle_sound(&mut self) {
+        let muted = {
+            let mut session = self.session.borrow_mut();
+            session.muted = !session.muted;
+            session.muted
+        };
+        self.say(if muted { "Sound off" } else { "Sound on" });
+    }
+
+    fn say(&mut self, text: &'static str) {
+        self.notice = Some((text, NOTICE_TIME));
+    }
+
+    fn play(&mut self, sound: Sound, volume: f32) {
+        if let Some(speaker) = &mut self.speaker
+            && !self.session.borrow().muted
+        {
+            speaker.play(sound, volume * VOLUME);
+        }
+    }
+
     /// Bites where the player clicked, and reacts to what came of it.
     fn hunt(&mut self, seconds: f32) {
-        // The demo has only made-up programs.
-        if CLICK.take() && self.scanner.is_some() {
-            self.hunt.lunge();
+        if CLICK.take() && !self.water.is_demo() && self.hunt.lunge() {
+            self.play(Sound::Whoosh, 0.5);
         }
         self.hear();
         let mouth = self.swim.mouth;
@@ -240,18 +339,22 @@ impl Game {
         let ahead = [angle.cos(), angle.sin()];
         match self.hunt.step(seconds) {
             None => {}
+            Some(Cue::Miss) => self.play(Sound::Snap, 0.6),
+            Some(Cue::Chew) => self.play(Sound::Chew, 0.35),
             Some(Cue::Reach) => {
                 if let Some((catch, bites)) = self.tank.catch(mouth, angle) {
                     self.verdict = None;
                     self.hunt.bite(bites);
+                    self.play(Sound::Crunch, 1.0);
                     self.crumble(mouth, ahead);
                     match catch {
-                        Catch::Ask(id) => self.jaws.ask(id),
-                        Catch::Force(id, prey) => self.jaws.force(id, prey),
+                        Catch::Ask(id) => self.water.ask(id),
+                        Catch::Force(id, prey) => self.water.force(id, prey),
                     }
                 }
             }
             Some(Cue::Bite) => {
+                self.play(Sound::Crunch, 1.0);
                 self.tank.chomp();
                 self.crumble(mouth, ahead);
             }
@@ -262,6 +365,11 @@ impl Game {
                 };
                 if matches!(verdict, News::Closed | News::Shut) {
                     self.hunt.gulp();
+                    self.play(Sound::Gulp, 0.9);
+                    if let Some(fish) = self.tank.held() {
+                        let mut session = self.session.borrow_mut();
+                        session.score().eat(id, &fish.name, fish.memory, mouth);
+                    }
                     self.tank.swallow();
                     self.debris.bone(mouth, ahead);
                     self.debris.bubbles(mouth, 14);
@@ -270,14 +378,19 @@ impl Game {
                 self.hunt.spit();
                 self.tank.spit(mouth, angle);
                 self.debris.bubbles(mouth, 8);
+                self.play(Sound::Spit, 0.9);
                 match verdict {
-                    News::Refused(reason) => self.tank.refuse(id, reason),
+                    News::Refused(reason) => {
+                        self.play(Sound::Clank, 0.7);
+                        self.tank.refuse(id, reason);
+                    }
                     News::Stayed(prey) => self.tank.warn(id, prey, false),
                     News::Hid(prey) => self.tank.warn(id, prey, true),
                     News::Asking(_) | News::Closed | News::Shut => {}
                 }
             }
             Some(Cue::GiveUp) => {
+                self.play(Sound::Spit, 0.9);
                 self.hunt.spit();
                 self.tank.spit(mouth, angle);
             }
@@ -286,7 +399,7 @@ impl Game {
 
     /// Takes in what came of the bites.
     fn hear(&mut self) {
-        while let Some((id, news)) = self.jaws.news() {
+        while let Some((id, news)) = self.water.news() {
             let held = self.tank.held().is_some_and(|fish| fish.id() == id);
             match news {
                 // The player has to answer, whatever the shark is doing.
@@ -294,7 +407,10 @@ impl Game {
                 // It waits until everything is chewed.
                 news if held => self.verdict = Some(news),
                 News::Closed | News::Shut => self.tank.leave(id),
-                News::Hid(prey) => self.tank.warn(id, prey, true),
+                News::Hid(prey) => {
+                    self.session.borrow_mut().score().undo(id);
+                    self.tank.warn(id, prey, true);
+                }
                 News::Stayed(_) | News::Refused(_) => {}
             }
         }
@@ -316,18 +432,31 @@ impl Game {
         };
         let own_seconds = seconds * self.hunt.tempo();
         self.swim.step(aim.unwrap_or(target), own_seconds);
-        if let Some(programs) = self.scanner.as_ref().and_then(Scanner::take) {
+        self.water.step(seconds);
+        if let Some(programs) = self.water.programs() {
             self.tank.update(&programs);
         }
         self.hunt(seconds);
         self.tank
             .step(own_seconds.min(seconds), self.swim.mouth, self.swim.angle);
         self.debris.step(seconds);
+        let mut session = self.session.borrow_mut();
+        let practice = session.practice;
+        let score = session.score();
+        score.step(seconds);
+        let score = &*score;
+        self.notice = self
+            .notice
+            .map(|(text, left)| (text, left - seconds))
+            .filter(|(_, left)| *left > 0.0);
 
         let left = HINT_TIME - self.opened.elapsed().as_secs_f32();
         let hint = hint
             .filter(|_| left > 0.0)
             .map(|hint| (hint, (left / HINT_FADE).min(1.0)));
+        let notice = self
+            .notice
+            .map(|(text, left)| (text, (left / HINT_FADE).min(1.0)));
         let fish = &self.tank.fish;
         self.stage.draw(&Scene {
             fish: fish
@@ -343,8 +472,20 @@ impl Game {
                 .map(|fish| (fish.text(), self.tank.label_place(fish), fish.is_warning()))
                 .collect(),
             shark: Pose::shark(&self.swim, self.hunt.jaw(), self.hunt.stretch()),
-            hint,
+            hint: notice.or(hint),
             warning: self.tank.warning(),
+            card: (!self.water.is_demo() && (practice || !score.is_empty())).then(|| Card {
+                title: if practice {
+                    "PRACTICE, NOTHING CLOSES"
+                } else {
+                    "RAM EATEN, ROUGHLY"
+                },
+                number: score.eaten(),
+                details: score.details(),
+                flash: score.flash(),
+                practice,
+            }),
+            pop: score.pop(self.stage.scale),
         })
     }
 }
@@ -368,6 +509,10 @@ fn complain(message: &str) {
 }
 
 fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
+    let session = Rc::new(RefCell::new(Session {
+        only,
+        ..Default::default()
+    }));
     // SAFETY: called once, before any window exists.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -385,6 +530,9 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
         None
     };
 
+    if demo.is_none() {
+        std::thread::spawn(sound::prepare);
+    }
     let window = create_window(demo.is_some())?;
     // SAFETY: the window belongs to this thread.
     let has_hotkey = demo.is_none()
@@ -398,12 +546,12 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
             .is_ok()
         };
     let hint = if has_hotkey {
-        "Click bite  |  Esc hide  |  Ctrl+Shift+F9 show  |  Q quit"
+        "Click bite  |  P practice  |  M mute  |  Esc hide  |  Ctrl+Shift+F9 show  |  Q quit"
     } else {
-        "Click bite  |  Esc hide  |  start Chum again to show  |  Q quit"
+        "Click bite  |  P practice  |  M mute  |  Esc hide  |  start Chum again to show  |  Q quit"
     };
 
-    let mut game = Some(Game::open(window, demo.is_some(), only.clone())?);
+    let mut game = Some(Game::open(window, demo.is_some(), session.clone())?);
     WISH.set(None);
     // Hide or quit, asked for with a key that is still down.
     let mut on_release = None;
@@ -420,14 +568,14 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
         }
         match next {
             Some(Wish::Quit) => break,
-            Some(Wish::Open) if game.is_none() => game = reopen(window, &only),
+            Some(Wish::Open) if game.is_none() => game = reopen(window, &session),
             Some(Wish::Toggle) => {
                 game = match game.take() {
                     Some(open) => {
                         open.close(window);
                         None
                     }
-                    None => reopen(window, &only),
+                    None => reopen(window, &session),
                 };
                 WISH.set(None);
             }
@@ -436,10 +584,20 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
                     open.close(window);
                 }
             }
+            Some(Wish::Practice) if demo.is_none() => {
+                if let Some(open) = &mut game {
+                    open.toggle_practice();
+                }
+            }
+            Some(Wish::Mute) if demo.is_none() => {
+                if let Some(open) = &mut game {
+                    open.toggle_sound();
+                }
+            }
             Some(Wish::Rebuild) if demo.is_none() => {
                 if let Some(open) = game.take() {
                     open.close(window);
-                    game = reopen(window, &only);
+                    game = reopen(window, &session);
                     WISH.set(None);
                 }
             }
@@ -488,7 +646,7 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
                 break;
             }
             std::thread::sleep(Duration::from_millis(500));
-            game = reopen(window, &only);
+            game = reopen(window, &session);
             WISH.set(None);
         }
     }
@@ -519,8 +677,8 @@ fn come_to_front(window: HWND) {
 }
 
 /// Opens the game again. If that fails it stays hidden; the hotkey tries again.
-fn reopen(window: HWND, only: &Option<String>) -> Option<Game> {
-    let game = Game::open(window, false, only.clone()).ok();
+fn reopen(window: HWND, session: &Rc<RefCell<Session>>) -> Option<Game> {
+    let game = Game::open(window, false, session.clone()).ok();
     if game.is_none() {
         // SAFETY: the window belongs to this thread.
         unsafe {
@@ -600,8 +758,14 @@ extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -
         WM_HOTKEY if w.0 as i32 == HOTKEY_TOGGLE => wish(Wish::Toggle),
         WM_HOTKEY if w.0 as i32 == HOTKEY_HIDE => wish(Wish::Hide),
         WM_HOTKEY if w.0 as i32 == HOTKEY_QUIT => wish(Wish::Quit),
+        WM_HOTKEY if w.0 as i32 == HOTKEY_PRACTICE => wish(Wish::Practice),
+        WM_HOTKEY if w.0 as i32 == HOTKEY_MUTE => wish(Wish::Mute),
         WM_KEYDOWN if w.0 == VK_ESCAPE.0 as usize => wish(Wish::Hide),
         WM_KEYDOWN if w.0 == VK_Q.0 as usize => wish(Wish::Quit),
+        // Bit 30: the key was down before, so this only repeats it.
+        WM_KEYDOWN if l.0 >> 30 & 1 == 1 => {}
+        WM_KEYDOWN if w.0 == VK_P.0 as usize => wish(Wish::Practice),
+        WM_KEYDOWN if w.0 == VK_M.0 as usize => wish(Wish::Mute),
         WM_DISPLAYCHANGE => wish(Wish::Rebuild),
         WM_CLOSE => wish(Wish::Quit),
         // A fast second click comes as a double click only in windows that ask for it.
