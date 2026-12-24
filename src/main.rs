@@ -6,6 +6,7 @@
 #![windows_subsystem = "windows"]
 
 mod demo;
+mod pace;
 mod sprite;
 mod stage;
 mod swim;
@@ -26,21 +27,22 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
-    VK_ESCAPE, VK_F9,
+    HOT_KEY_MODIFIERS, INPUT, INPUT_MOUSE, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+    SendInput, UnregisterHotKey, VK_ESCAPE, VK_F9, VK_Q,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    FindWindowW, GetCursorPos, GetWindowThreadProcessId, HWND_TOPMOST, MB_ICONERROR, MSG,
-    MessageBoxW, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_QUIT, WM_SETCURSOR,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WaitMessage,
+    FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST,
+    MB_ICONERROR, MSG, MessageBoxW, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow,
+    WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_QUIT, WM_SETCURSOR, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WaitMessage,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use demo::Demo;
+use pace::Pace;
 use stage::Stage;
 use swim::Swim;
 
@@ -49,6 +51,7 @@ const CLASS: PCWSTR = w!("ChumGame");
 const OPEN: u32 = WM_APP + 1;
 const HOTKEY_TOGGLE: i32 = 1;
 const HOTKEY_HIDE: i32 = 2;
+const HOTKEY_QUIT: i32 = 3;
 
 const HINT_TIME: f32 = 5.0;
 const HINT_FADE: f32 = 0.5;
@@ -60,8 +63,6 @@ enum Wish {
     Open,
     Toggle,
     Hide,
-    /// Another window came to the front.
-    LostFocus,
     /// The screens changed.
     Rebuild,
     Quit,
@@ -88,7 +89,9 @@ struct Game {
     /// Length of one screen refresh.
     refresh: f32,
     opened: Instant,
-    last_frame: Instant,
+    pace: Pace,
+    /// The window in front when the game opened: Chum, or another one if Windows refused.
+    front: HWND,
 }
 
 impl Game {
@@ -130,14 +133,11 @@ impl Game {
         unsafe {
             let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
             if take_focus {
-                let _ = SetForegroundWindow(window);
-                // Esc works even if Windows did not give us the keyboard.
-                let _ = RegisterHotKey(
-                    Some(window),
-                    HOTKEY_HIDE,
-                    HOT_KEY_MODIFIERS(0),
-                    VK_ESCAPE.0 as u32,
-                );
+                come_to_front(window);
+                // Windows can refuse to give us the keyboard. These keys work anyway.
+                for (id, key) in [(HOTKEY_HIDE, VK_ESCAPE), (HOTKEY_QUIT, VK_Q)] {
+                    let _ = RegisterHotKey(Some(window), id, HOT_KEY_MODIFIERS(0), key.0 as u32);
+                }
             }
         }
         Ok(Self {
@@ -146,28 +146,37 @@ impl Game {
             origin: [left, top],
             refresh,
             opened,
-            last_frame: Instant::now(),
+            pace: Pace::new(refresh),
+            // SAFETY: has no arguments.
+            front: unsafe { GetForegroundWindow() },
         })
+    }
+
+    /// True when the player went to another window.
+    fn is_left(&mut self, window: HWND) -> bool {
+        // SAFETY: has no arguments.
+        let front = unsafe { GetForegroundWindow() };
+        if front == window || self.front.is_invalid() {
+            self.front = front;
+        }
+        // No window is in front for a moment while Windows switches.
+        !front.is_invalid() && front != self.front
     }
 
     fn close(self, window: HWND) {
         // SAFETY: the window belongs to this thread.
         unsafe {
-            let _ = UnregisterHotKey(Some(window), HOTKEY_HIDE);
+            for id in [HOTKEY_HIDE, HOTKEY_QUIT] {
+                let _ = UnregisterHotKey(Some(window), id);
+            }
             let _ = ShowWindow(window, SW_HIDE);
         }
     }
 
-    fn frame(&mut self, target: [f32; 2], hint: Option<&str>) -> Result<()> {
-        let now = Instant::now();
-        let elapsed = (now - self.last_frame).as_secs_f32();
-        self.last_frame = now;
-        // Frames are shown on whole refreshes, so motion advances in whole refreshes.
-        // The raw clock wobbles a little and the eye sees that as jitter.
-        let seconds = (elapsed / self.refresh).round().max(1.0) * self.refresh;
-        self.swim.step(target, seconds.min(0.1));
+    fn frame(&mut self, target: [f32; 2], seconds: f32, hint: Option<&str>) -> Result<()> {
+        self.swim.step(target, seconds);
 
-        let left = HINT_TIME - (now - self.opened).as_secs_f32();
+        let left = HINT_TIME - self.opened.elapsed().as_secs_f32();
         let hint = hint
             .filter(|_| left > 0.0)
             .map(|hint| (hint, (left / HINT_FADE).min(1.0)));
@@ -247,11 +256,9 @@ fn run(mut demo: Option<Demo>) -> Result<()> {
                 };
                 WISH.set(None);
             }
-            Some(Wish::Hide | Wish::LostFocus) if demo.is_none() => {
+            Some(Wish::Hide) if demo.is_none() => {
                 if let Some(open) = game.take() {
                     open.close(window);
-                    // Hiding also takes the focus away, which is not news.
-                    WISH.set(None);
                 }
             }
             Some(Wish::Rebuild) if demo.is_none() => {
@@ -269,11 +276,16 @@ fn run(mut demo: Option<Demo>) -> Result<()> {
             unsafe { WaitMessage()? };
             continue;
         };
+        if demo.is_none() && open.is_left(window) {
+            wish(Wish::Hide);
+            continue;
+        }
         if !open.stage.wait() {
             continue;
         }
+        let seconds = open.pace.next();
         let target = match &mut demo {
-            Some(demo) => match demo.next(open.refresh) {
+            Some(demo) => match demo.next(seconds) {
                 Some(target) => target,
                 None => break,
             },
@@ -282,7 +294,8 @@ fn run(mut demo: Option<Demo>) -> Result<()> {
                 [(x - open.origin[0]) as f32, (y - open.origin[1]) as f32]
             }
         };
-        if open.frame(target, Some(hint)).is_err() {
+        let hint = demo.is_none().then_some(hint);
+        if open.frame(target, seconds, hint).is_err() {
             // The graphics card was reset. Start again with a new stage.
             if let Some(open) = game.take() {
                 open.close(window);
@@ -304,6 +317,21 @@ fn run(mut demo: Option<Demo>) -> Result<()> {
     }
     // SAFETY: the window belongs to this thread.
     unsafe { DestroyWindow(window) }
+}
+
+/// Puts the window in front and gives it the keyboard.
+fn come_to_front(window: HWND) {
+    // Windows only lets the program with the latest input do this. An empty mouse event,
+    // which moves and clicks nothing, makes that us. PowerToys does the same.
+    let nothing = INPUT {
+        r#type: INPUT_MOUSE,
+        ..Default::default()
+    };
+    // SAFETY: the window belongs to this thread and the size matches the structure.
+    unsafe {
+        SendInput(&[nothing], size_of::<INPUT>() as i32);
+        let _ = SetForegroundWindow(window);
+    }
 }
 
 /// Opens the game again. If that fails it stays hidden; the hotkey tries again.
@@ -387,9 +415,9 @@ extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -
         OPEN => wish(Wish::Open),
         WM_HOTKEY if w.0 as i32 == HOTKEY_TOGGLE => wish(Wish::Toggle),
         WM_HOTKEY if w.0 as i32 == HOTKEY_HIDE => wish(Wish::Hide),
+        WM_HOTKEY if w.0 as i32 == HOTKEY_QUIT => wish(Wish::Quit),
         WM_KEYDOWN if w.0 == VK_ESCAPE.0 as usize => wish(Wish::Hide),
-        WM_KEYDOWN if w.0 == b'Q' as usize => wish(Wish::Quit),
-        WM_ACTIVATE if (w.0 & 0xffff) as u32 == WA_INACTIVE => wish(Wish::LostFocus),
+        WM_KEYDOWN if w.0 == VK_Q.0 as usize => wish(Wish::Quit),
         WM_DISPLAYCHANGE => wish(Wish::Rebuild),
         WM_CLOSE => wish(Wish::Quit),
         // The shark is the mouse pointer.

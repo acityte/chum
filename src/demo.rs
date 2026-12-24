@@ -27,7 +27,7 @@ impl Demo {
     }
 
     /// Where the pretend mouse is for this frame. `None` when the time is up.
-    pub fn next(&mut self, refresh: f32) -> Option<[f32; 2]> {
+    pub fn next(&mut self, step: f32) -> Option<[f32; 2]> {
         let now = Instant::now();
         if self
             .frames
@@ -37,7 +37,7 @@ impl Demo {
             return None;
         }
         self.frames.push(now);
-        self.clock += refresh;
+        self.clock += step;
         // A figure that visits every direction, inside a 1080p screen.
         Some([
             960.0 + 700.0 * (self.clock * 1.1).sin(),
