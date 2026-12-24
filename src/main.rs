@@ -46,19 +46,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    FindWindowW, GetCursorPos, GetWindowThreadProcessId, HWND_TOPMOST, MA_ACTIVATEANDEAT,
-    MB_ICONERROR, MSG, MessageBoxW, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW,
-    RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor,
+    FindWindowW, GetCursorPos, GetWindowThreadProcessId, HWND_TOPMOST, IsWindowVisible,
+    MA_ACTIVATEANDEAT, MB_ICONERROR, MSG, MessageBoxW, PM_REMOVE, PeekMessageW, PostMessageW,
+    RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor,
     SetForegroundWindow, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_QUIT, WM_RBUTTONUP,
-    WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WaitMessage,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_QUIT,
+    WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WaitMessage,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use bite::{News, Prey};
 use debris::Debris;
 use demo::{Demo, Mode};
+use front::Place;
 use hunt::{Cue, Hunt};
 use pace::Pace;
 use pose::Pose;
@@ -120,10 +122,12 @@ enum Wish {
 
 thread_local! {
     static WISH: Cell<Option<Wish>> = const { Cell::new(None) };
-    /// The player clicked.
-    static CLICK: Cell<bool> = const { Cell::new(false) };
+    /// The player clicked here.
+    static CLICK: Cell<Option<[f32; 2]>> = const { Cell::new(None) };
     /// The game is open, but the player is in another program.
     static AWAY: Cell<bool> = const { Cell::new(false) };
+    /// The next release of the button on the icon ends a double click.
+    static SECOND: Cell<bool> = const { Cell::new(false) };
     /// The message that Windows sends when the taskbar started again.
     static NEW_TASKBAR: Cell<u32> = const { Cell::new(0) };
 }
@@ -175,6 +179,8 @@ struct Game {
     /// A short text at the top, and the time it is there.
     notice: Option<(&'static str, f32)>,
     hunt: Hunt,
+    /// The fish that the player clicked.
+    goal: Option<Id>,
     /// What came of the bite in the fish that is in the mouth.
     verdict: Option<News>,
     debris: Debris,
@@ -196,6 +202,8 @@ struct Game {
     front: HWND,
     /// The player is in another program and the game waits.
     away: bool,
+    /// The program on another screen the player is in.
+    beside: Option<HWND>,
     /// When the player came, or came back.
     settled: Instant,
 }
@@ -205,7 +213,7 @@ impl Game {
     fn open(window: HWND, demo: bool, session: Rc<RefCell<Session>>) -> Result<Self> {
         let opened = Instant::now();
         // A click from before does not count.
-        CLICK.set(false);
+        CLICK.set(None);
         AWAY.set(false);
         let mouse = mouse();
         // SAFETY: plain Win32 calls with valid arguments.
@@ -281,6 +289,7 @@ impl Game {
             notice: None,
             session,
             hunt: Hunt::new(),
+            goal: None,
             verdict: None,
             debris,
             question: None,
@@ -293,6 +302,7 @@ impl Game {
             pace: Pace::new(refresh),
             front: front::window().unwrap_or_default(),
             away: false,
+            beside: None,
             settled: Instant::now(),
         })
     }
@@ -305,6 +315,7 @@ impl Game {
         };
         if front == window {
             self.front = front;
+            self.beside = None;
             if self.away {
                 self.away = false;
                 AWAY.set(false);
@@ -320,8 +331,17 @@ impl Game {
         if front == self.front && !self.away {
             return false;
         }
-        if !front::can_stay(window, front) {
-            return true;
+        match front::place(window, front) {
+            // The player closed or minimized the other program, and Windows chose the next
+            // window by itself. Nobody wanted to go there.
+            Place::Below if self.beside.is_some_and(front::is_gone) => {
+                self.beside = None;
+                come_to_front(window);
+                return false;
+            }
+            Place::Below => return true,
+            Place::Beside => self.beside = Some(front),
+            Place::Windows => self.beside = None,
         }
         if !self.away {
             self.away = true;
@@ -396,7 +416,11 @@ impl Game {
     /// Bites where the player clicked, and reacts to what came of it.
     fn hunt(&mut self, seconds: f32) {
         let counts = self.settled.elapsed().as_secs_f32() > SETTLE && !self.water.is_demo();
-        if CLICK.take() && counts && self.hunt.lunge() {
+        if let Some(place) = CLICK.take()
+            && counts
+            && self.hunt.lunge()
+        {
+            self.goal = self.tank.pick(place);
             self.play(Sound::Whoosh, 0.5, 0.4);
         }
         self.hear();
@@ -410,7 +434,8 @@ impl Game {
             Some(Cue::Miss) => self.play(Sound::Snap, 0.6, 0.4),
             Some(Cue::Chew) => self.play(Sound::Chew, 0.35, heft),
             Some(Cue::Reach) => {
-                if let Some((catch, bites)) = self.tank.catch(mouth, angle) {
+                let caught = self.goal.and_then(|id| self.tank.catch(id, mouth, angle));
+                if let Some((catch, bites)) = caught {
                     self.verdict = None;
                     let heft = self.tank.held().map_or(0.0, |fish| fish.kind.heft());
                     self.hunt.bite(bites, heft);
@@ -512,6 +537,17 @@ impl Game {
             .eat(&meal.name, meal.memory, mouth, big);
     }
 
+    /// The fish in the mouth gets away, because its program waits for an answer.
+    fn let_go(&mut self) {
+        if let Some(fish) = self.tank.held() {
+            let heft = fish.kind.heft();
+            self.verdict = None;
+            self.hunt.spit();
+            self.tank.spit(self.swim.mouth, self.swim.angle);
+            self.play(Sound::Spit, 0.9, heft);
+        }
+    }
+
     /// The teeth go through the fish.
     fn crumble(&mut self, mouth: [f32; 2], ahead: [f32; 2]) {
         let Some(fish) = self.tank.held() else {
@@ -526,9 +562,9 @@ impl Game {
     }
 
     fn frame(&mut self, target: [f32; 2], seconds: f32, hint: Option<&str>) -> Result<()> {
-        // The shark throws itself at the fish under the mouse.
+        // The shark throws itself at the fish that was clicked.
         let aim = if self.hunt.is_lunging() {
-            self.tank.aim(target)
+            self.goal.and_then(|id| self.tank.aim(id))
         } else {
             None
         };
@@ -696,11 +732,18 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
             Some(Wish::Open) if game.is_none() => game = reopen(window, &session),
             Some(Wish::Open) => come_to_front(window),
             Some(Wish::Menu) => {
+                let before = front::window();
                 come_to_front(window);
                 match tray::menu(window, game.is_some(), has_hotkey) {
                     Some(Choice::Toggle) => wish(Wish::Toggle),
                     Some(Choice::Quit) => wish(Wish::Quit),
                     None => {}
+                }
+                // A hidden window must not keep the keyboard.
+                if game.is_none()
+                    && let Some(before) = before
+                {
+                    come_to_front(before);
                 }
                 continue;
             }
@@ -761,6 +804,9 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
             continue;
         }
         let seconds = open.pace.next();
+        if open.pace.was_paused() {
+            open.tank.forget_warnings();
+        }
         let target = match &mut demo {
             Some(demo) => match demo.next(seconds) {
                 Some(target) => target,
@@ -780,7 +826,9 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
         if let Some(question) = open.question.take() {
             // Step aside, so the player can answer it.
             come_to_front(question);
-            if front::window() == Some(question) && front::can_stay(window, question) {
+            if front::window() == Some(question) && front::place(window, question) == Place::Beside
+            {
+                open.let_go();
                 continue;
             }
             if let Some(open) = game.take() {
@@ -934,6 +982,9 @@ extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -
         WM_HOTKEY if w.0 as i32 == HOTKEY_QUIT => wish(Wish::Quit),
         WM_HOTKEY if w.0 as i32 == HOTKEY_PRACTICE => wish(Wish::Practice),
         WM_HOTKEY if w.0 as i32 == HOTKEY_MUTE => wish(Wish::Mute),
+        // Typed after the menu of the icon closed, and not meant for a hidden game.
+        // SAFETY: only reads.
+        WM_KEYDOWN if !unsafe { IsWindowVisible(window) }.as_bool() => {}
         WM_KEYDOWN if w.0 == VK_ESCAPE.0 as usize => wish(Wish::Hide),
         WM_KEYDOWN if w.0 == VK_Q.0 as usize => wish(Wish::Quit),
         // Bit 30: the key was down before, so this only repeats it.
@@ -942,14 +993,24 @@ extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -
         WM_KEYDOWN if w.0 == VK_M.0 as usize => wish(Wish::Mute),
         // A click that only comes back to the game does not bite.
         WM_MOUSEACTIVATE if AWAY.get() => return LRESULT(MA_ACTIVATEANDEAT as isize),
-        TRAY if l.0 as u32 == WM_LBUTTONUP => wish(Wish::Toggle),
+        // The second half of a double click would undo the first.
+        TRAY if l.0 as u32 == WM_LBUTTONDBLCLK => SECOND.set(true),
+        TRAY if l.0 as u32 == WM_LBUTTONUP => {
+            if !SECOND.take() {
+                wish(Wish::Toggle);
+            }
+        }
         TRAY if l.0 as u32 == WM_RBUTTONUP => wish(Wish::Menu),
         TRAY => {}
         _ if message == NEW_TASKBAR.get() => wish(Wish::Icon),
         WM_DISPLAYCHANGE => wish(Wish::Rebuild),
         WM_CLOSE => wish(Wish::Quit),
         // A fast second click comes as a double click only in windows that ask for it.
-        WM_LBUTTONDOWN => CLICK.set(true),
+        WM_LBUTTONDOWN => {
+            // Two signed 16-bit numbers: across and down.
+            let [x, y] = [l.0 as i16, (l.0 >> 16) as i16];
+            CLICK.set(Some([x as f32, y as f32]));
+        }
         // The shark is the mouse pointer.
         WM_SETCURSOR => unsafe {
             SetCursor(None);
@@ -977,7 +1038,7 @@ fn mouse() -> [i32; 2] {
     [point.x, point.y]
 }
 
-/// Left, top, width and height of a screen, and the length of one refresh in seconds.
+/// Left, top, width and height of the free part of a screen, and the length of one refresh in seconds.
 unsafe fn screen(monitor: HMONITOR) -> Result<([i32; 4], f32)> {
     let mut info = MONITORINFOEXW {
         monitorInfo: MONITORINFO {
@@ -999,7 +1060,8 @@ unsafe fn screen(monitor: HMONITOR) -> Result<([i32; 4], f32)> {
             &mut mode,
         );
     }
-    let area = info.monitorInfo.rcMonitor;
+    // Without the taskbar, so that it can still be used.
+    let area = info.monitorInfo.rcWork;
     // Windows reports 0 or 1 for "the default rate".
     let rate = if mode.dmDisplayFrequency > 1 {
         mode.dmDisplayFrequency

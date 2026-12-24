@@ -243,23 +243,24 @@ impl Tank {
         });
     }
 
-    /// The fish that a bite here would get. Small ones first: they are in front.
-    fn at(&self, place: [f32; 2]) -> Option<usize> {
-        let slack = 3.0 * self.scale;
-        self.fish.iter().rposition(|fish| {
-            let half = self.half(fish.kind);
-            let near = |axis: usize| (fish.at[axis] - place[axis]).abs() <= half[axis] + slack;
-            let ready = match fish.mood {
-                Mood::Loose { age, .. } => age >= SLIPPERY,
-                _ => fish.is_free() && fish.tumble <= 0.0,
-            };
-            ready && !fish.leaving && near(0) && near(1)
-        })
+    /// The fish that a click here means. Small ones first: they are in front.
+    pub fn pick(&self, place: [f32; 2]) -> Option<Id> {
+        let hit = self.fish.iter().rfind(|fish| self.is_near(fish, place))?;
+        // If it can't be bitten yet, the click must not go to a fish behind it.
+        is_ready(hit).then_some(hit.id)
     }
 
-    /// Where the fish at this place is, to lunge at it.
-    pub fn aim(&self, place: [f32; 2]) -> Option<[f32; 2]> {
-        self.at(place).map(|index| self.fish[index].at)
+    fn is_near(&self, fish: &Fish, place: [f32; 2]) -> bool {
+        let half = self.half(fish.kind);
+        let near =
+            |axis: usize| (fish.at[axis] - place[axis]).abs() <= half[axis] + self.scale * 3.0;
+        near(0) && near(1)
+    }
+
+    /// Where this fish is, to lunge at it.
+    pub fn aim(&self, id: Id) -> Option<[f32; 2]> {
+        let fish = self.fish.iter().find(|fish| fish.id == id)?;
+        is_ready(fish).then_some(fish.at)
     }
 
     /// The fish in the mouth.
@@ -267,13 +268,16 @@ impl Tank {
         self.fish.iter().find(|fish| !fish.is_free())
     }
 
-    /// Closes the mouth at this place, coming from this direction. Also says how many
-    /// bites the fish takes.
-    pub fn catch(&mut self, mouth: [f32; 2], angle: f32) -> Option<(Catch, u8)> {
+    /// Closes the mouth on this fish if it is there, coming from this direction. Other
+    /// fish on the way are safe: a bite can end a program. Also says how many bites it takes.
+    pub fn catch(&mut self, id: Id, mouth: [f32; 2], angle: f32) -> Option<(Catch, u8)> {
         if self.held().is_some() {
             return None;
         }
-        let hit = self.at(mouth)?;
+        let hit = self.fish.iter().position(|fish| fish.id == id)?;
+        if !is_ready(&self.fish[hit]) || !self.is_near(&self.fish[hit], mouth) {
+            return None;
+        }
         let needed = self.species[self.fish[hit].kind as usize].bites;
         let fish = &mut self.fish[hit];
         fish.turn = fish.side;
@@ -429,6 +433,14 @@ impl Tank {
         self.drop_warning(id);
         if let Some(fish) = self.fish.iter_mut().find(|fish| fish.id == id) {
             fish.calm_down();
+        }
+    }
+
+    /// After a pause nobody remembers the warning, so the next bite is polite again.
+    pub fn forget_warnings(&mut self) {
+        let warned = self.fish.iter().filter(|fish| fish.is_warning());
+        for id in warned.map(|fish| fish.id).collect::<Vec<_>>() {
+            self.release(id);
         }
     }
 
@@ -659,6 +671,15 @@ impl Tank {
 }
 
 /// The kind of fish for this much memory. `now` is what it is already, if anything.
+/// Can it be bitten right now?
+fn is_ready(fish: &Fish) -> bool {
+    !fish.leaving
+        && match fish.mood {
+            Mood::Loose { age, .. } => age >= SLIPPERY,
+            _ => fish.is_free() && fish.tumble <= 0.0,
+        }
+}
+
 fn kind(memory: u64, now: Option<Kind>) -> Kind {
     const BORDERS: [(u64, Kind); 5] = [
         (100, Kind::Minnow),
@@ -855,11 +876,62 @@ mod tests {
         Prey::default()
     }
 
+    fn aim(tank: &Tank, place: [f32; 2]) -> Option<[f32; 2]> {
+        tank.pick(place).and_then(|id| tank.aim(id))
+    }
+
+    /// Clicks here, with the mouth already in place.
+    fn bite(tank: &mut Tank, place: [f32; 2], angle: f32) -> Option<(Catch, u8)> {
+        tank.pick(place).and_then(|id| tank.catch(id, place, angle))
+    }
+
+    #[test]
+    fn a_bite_never_gets_another_fish_than_the_clicked_one() {
+        let mut tank = tank();
+        tank.update(&[program(1, "Clicked", 300), program(2, "On the way", 300)]);
+        tank.fish[0].at = MIDDLE;
+        tank.fish[1].at = [500.0, 700.0];
+        let [clicked, other] = [0, 1].map(|index| tank.fish[index].id);
+        tank.warn(other, prey(), false);
+        tank.feel(2.0);
+        assert_eq!(tank.pick(MIDDLE), Some(clicked));
+        // The mouth is still at the warned fish.
+        assert_eq!(tank.catch(clicked, [500.0, 700.0], 0.0), None);
+        assert!(tank.held().is_none() && tank.warning().is_some());
+        assert_eq!(
+            tank.catch(clicked, MIDDLE, 0.0),
+            Some((Catch::Ask(clicked), 2))
+        );
+    }
+
+    #[test]
+    fn a_fish_that_is_not_ready_covers_the_one_behind_it() {
+        let mut tank = tank();
+        tank.update(&[program(1, "One", 300), program(2, "Two", 300)]);
+        for fish in &mut tank.fish {
+            fish.at = MIDDLE;
+        }
+        let front = tank.fish[1].id;
+        tank.warn(front, prey(), false);
+        assert_eq!(tank.pick(MIDDLE), None);
+        tank.feel(2.0);
+        assert_eq!(tank.pick(MIDDLE), Some(front));
+    }
+
+    #[test]
+    fn after_a_pause_a_bite_is_polite_again() {
+        let (mut tank, id) = one_fish();
+        tank.warn(id, prey(), false);
+        tank.forget_warnings();
+        assert_eq!(tank.warning(), None);
+        assert_eq!(bite(&mut tank, MIDDLE, 0.0), Some((Catch::Ask(id), 2)));
+    }
+
     const MIDDLE: [f32; 2] = [1000.0, 700.0];
 
     /// Bites until nothing is left to see.
     fn eat_up(tank: &mut Tank, at: [f32; 2]) -> Catch {
-        let (catch, needed) = tank.catch(at, 0.0).unwrap();
+        let (catch, needed) = bite(tank, at, 0.0).unwrap();
         for _ in 1..needed {
             assert!(tank.held().unwrap().is_visible());
             tank.chomp();
@@ -871,10 +943,17 @@ mod tests {
     #[test]
     fn a_bite_needs_a_fish_at_the_mouth_and_holds_one() {
         let (mut tank, id) = one_fish();
-        assert_eq!(tank.catch([1000.0, 300.0], 0.0), None);
-        assert_eq!(tank.aim([1010.0, 700.0]), Some(MIDDLE));
-        assert_eq!(tank.catch([1010.0, 700.0], 0.0), Some((Catch::Ask(id), 2)));
-        assert_eq!(tank.catch([1010.0, 700.0], 0.0), None, "the mouth is full");
+        assert_eq!(bite(&mut tank, [1000.0, 300.0], 0.0), None);
+        assert_eq!(aim(&tank, [1010.0, 700.0]), Some(MIDDLE));
+        assert_eq!(
+            bite(&mut tank, [1010.0, 700.0], 0.0),
+            Some((Catch::Ask(id), 2))
+        );
+        assert_eq!(
+            bite(&mut tank, [1010.0, 700.0], 0.0),
+            None,
+            "the mouth is full"
+        );
         for _ in 0..60 {
             tank.step(1.0 / 60.0, [400.0, 400.0], 0.0);
         }
@@ -895,7 +974,7 @@ mod tests {
         ] {
             let (mut tank, _) = one_fish();
             tank.fish[0].side = turn;
-            tank.catch(MIDDLE, angle);
+            bite(&mut tank, MIDDLE, angle);
             let Shape::Eaten { bites: 1, nose } = tank.fish[0].shape() else {
                 panic!("not eaten");
             };
@@ -909,7 +988,7 @@ mod tests {
             for side in [1.0, -1.0] {
                 let (mut tank, _) = one_fish();
                 tank.fish[0].side = side;
-                tank.catch(MIDDLE, from);
+                bite(&mut tank, MIDDLE, from);
                 for step in 0..90 {
                     let angle = if step < 30 { from } else { to };
                     tank.step(1.0 / 60.0, MIDDLE, angle);
@@ -986,7 +1065,11 @@ mod tests {
         assert!(tank.warning().unwrap().contains("unsaved work is lost"));
         assert_eq!(tank.fish[0].shape(), Shape::Marked);
         let at = tank.fish[0].at;
-        assert_eq!(tank.catch(at, 0.0), None, "a double click does nothing");
+        assert_eq!(
+            bite(&mut tank, at, 0.0),
+            None,
+            "a double click does nothing"
+        );
         swim(&mut tank, SLIPPERY + 0.1);
         let at = tank.fish[0].at;
         assert!((at[0] - MIDDLE[0]).abs() < 600.0, "it stays close: {at:?}");

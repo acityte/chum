@@ -39,11 +39,11 @@ Chum stays open when another screen, the taskbar or the Start menu is used, and 
 
 ## What a bite does
 
-**The first bite asks.** It has the same effect as the X of a window, so a program can still offer to save. If it opens a question in a new window, that window comes to the front.
+**The first bite asks.** It has the same effect as the X of a window, so a program can still offer to save. If it opens a question in a new window, that window comes to the front and the fish swims free.
 
-**A program that closes** leaves a bone, and its memory is added to the score. The score is an estimate: Windows rarely frees exactly the amount a program used.
+**A program that closes** right after the bite leaves a bone, and its memory is added to the score. The score is an estimate: Windows rarely frees exactly the amount a program used.
 
-**A program that stays open,** or continues to run without a window, is spat out again with a red warning. Biting it a second time within 12 seconds ends it by force. **Work that is not saved is then lost.** After 12 seconds, a bite is polite again.
+**A program that stays open,** or continues to run without a window, is spat out again with a red warning. Biting it a second time within 12 seconds ends it by force. **Work that is not saved is then lost.** After 12 seconds, or after Chum was hidden, a bite is polite again.
 
 Some programs ask to save inside their own window, as Notepad does. Chum cannot detect this, so the warning mentions that the program may be asking.
 

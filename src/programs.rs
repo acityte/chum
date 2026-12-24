@@ -265,6 +265,9 @@ fn root<'a>(
     process
 }
 
+/// Folders where launchers like Steam, Ubisoft Connect and GOG Galaxy keep games.
+const GAMES: [&str; 2] = ["games", "steamapps"];
+
 /// Is a process with path `child` part of the program at `parent`, which started it?
 /// `shown` has the paths of all processes with a window.
 fn is_part_of(child: &str, parent: &str, shown: &HashSet<&str>) -> bool {
@@ -279,18 +282,30 @@ fn is_part_of(child: &str, parent: &str, shown: &HashSet<&str>) -> bool {
     if stem(child) == "msedgewebview2" {
         return true;
     }
-    // Outlook opens Word from the same folder. Two programs with windows are two programs.
+    // Two programs with windows are two programs.
     if shown.contains(child) && shown.contains(parent) {
         return false;
     }
-    // Helpers live in the folder of their program or below it. Steam keeps games there too.
-    match parent.rsplit_once('\\') {
-        // Everything on a drive is below its root, so that says nothing.
-        Some((folder, _)) if folder.contains('\\') => child
-            .strip_prefix(folder)
-            .is_some_and(|rest| rest.starts_with('\\') && !rest.contains(r"\steamapps\")),
-        _ => false,
+    // Helpers live in the folder of their program or below it.
+    let Some((folder, _)) = parent.rsplit_once('\\') else {
+        return false;
+    };
+    // Everything on a drive is below its root, so that says nothing.
+    if !folder.contains('\\') {
+        return false;
     }
+    let Some(rest) = child
+        .strip_prefix(folder)
+        .and_then(|rest| rest.strip_prefix('\\'))
+    else {
+        return false;
+    };
+    // Launchers keep the games they start there too.
+    if rest.split('\\').any(|part| GAMES.contains(&part)) {
+        return false;
+    }
+    // Outlook opens Word from its own folder, also when Outlook has no window.
+    rest.contains('\\') || !shown.contains(child)
 }
 
 fn is_host(path: &str) -> bool {
@@ -719,6 +734,18 @@ mod tests {
         ];
         let found = grouped(&processes, &[window(1), window(2)]);
         assert_eq!(found, [(1, 11), (2, 20)]);
+    }
+
+    #[test]
+    fn a_program_is_not_named_after_a_launcher_without_a_window() {
+        let processes = [
+            process(1, 0, 1, r"c:\galaxy\client.exe", 10),
+            process(2, 1, 2, r"c:\galaxy\games\doom\doom.exe", 20),
+            process(3, 0, 3, r"c:\office\outlook.exe", 30),
+            process(4, 3, 4, r"c:\office\winword.exe", 40),
+        ];
+        let found = grouped(&processes, &[window(2), window(4)]);
+        assert_eq!(found, [(2, 20), (4, 40)]);
     }
 
     #[test]

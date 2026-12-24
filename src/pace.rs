@@ -13,6 +13,8 @@ pub struct Pace {
     usual: f32,
     /// Time that passed but was not shown yet, in seconds.
     owed: f32,
+    /// The time since the frame before, however long it was.
+    paused: f32,
 }
 
 impl Pace {
@@ -22,6 +24,7 @@ impl Pace {
             last: Instant::now(),
             usual: guess,
             owed: 0.0,
+            paused: 0.0,
         }
     }
 
@@ -30,7 +33,13 @@ impl Pace {
         let now = Instant::now();
         let elapsed = (now - self.last).as_secs_f32();
         self.last = now;
+        self.paused = elapsed;
         self.even_out(elapsed)
+    }
+
+    /// Did the game stand still, for example because the PC slept?
+    pub fn was_paused(&self) -> bool {
+        self.paused > 1.0
     }
 
     /// The clock wobbles a little from frame to frame, which the eye sees as jitter.

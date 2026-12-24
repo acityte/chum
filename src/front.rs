@@ -33,22 +33,42 @@ pub fn window() -> Option<HWND> {
     (!front.is_invalid()).then_some(front)
 }
 
-/// Can the game stay open while the player is in `other`? Not if `other` is a program on
-/// the screen of the game: the game would cover it.
-pub fn can_stay(game: HWND, other: HWND) -> bool {
+/// Where the player went.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    /// A part of Windows. The game can stay open.
+    Windows,
+    /// A program on another screen. The game can stay open.
+    Beside,
+    /// A program on the screen of the game, which would cover it.
+    Below,
+}
+
+pub fn place(game: HWND, other: HWND) -> Place {
     // SAFETY: these only read, also from a window that is gone.
     unsafe {
         let mut class = [0; 128];
         let length = GetClassNameW(other, &mut class) as usize;
         let class = String::from_utf16_lossy(&class[..length]);
         let screen = |window| MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-        let is_seen = IsWindowVisible(other).as_bool() && !IsIconic(other).as_bool();
-        !covers(&class, screen(other) == screen(game), is_seen)
+        judge(&class, screen(other) == screen(game), is_gone(other))
     }
 }
 
-fn covers(class: &str, same_screen: bool, is_seen: bool) -> bool {
-    same_screen && is_seen && !WINDOWS_ITSELF.contains(&class)
+fn judge(class: &str, same_screen: bool, is_gone: bool) -> Place {
+    if WINDOWS_ITSELF.contains(&class) {
+        Place::Windows
+    } else if same_screen && !is_gone {
+        Place::Below
+    } else {
+        Place::Beside
+    }
+}
+
+/// Is this window closed, hidden or minimized?
+pub fn is_gone(window: HWND) -> bool {
+    // SAFETY: as above.
+    unsafe { !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() }
 }
 
 #[cfg(test)]
@@ -57,13 +77,13 @@ mod tests {
 
     #[test]
     fn only_a_program_on_the_same_screen_is_covered() {
-        assert!(covers("Chrome_WidgetWin_1", true, true));
+        assert_eq!(judge("Chrome_WidgetWin_1", true, false), Place::Below);
         // A folder belongs to the same program as the desktop.
-        assert!(covers("CabinetWClass", true, true));
-        assert!(!covers("Chrome_WidgetWin_1", false, true));
-        assert!(!covers("Chrome_WidgetWin_1", true, false));
+        assert_eq!(judge("CabinetWClass", true, false), Place::Below);
+        assert_eq!(judge("Chrome_WidgetWin_1", false, false), Place::Beside);
+        assert_eq!(judge("Chrome_WidgetWin_1", true, true), Place::Beside);
         // The desktop is one window over all screens.
-        assert!(!covers("Progman", true, true));
-        assert!(!covers("Shell_TrayWnd", true, true));
+        assert_eq!(judge("Progman", true, false), Place::Windows);
+        assert_eq!(judge("Shell_TrayWnd", true, false), Place::Windows);
     }
 }
