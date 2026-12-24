@@ -32,19 +32,25 @@ pub enum Sound {
     /// The teeth go through a fish.
     Crunch,
     Chew,
-    /// Down it goes, and the bone falls.
+    /// Down it goes.
     Gulp,
+    /// The bone comes out.
+    Bone,
+    /// What a really big meal does.
+    Burp,
     Spit,
     /// The teeth hit something they can't bite.
     Clank,
 }
 
-const ALL: [Sound; 7] = [
+const ALL: [Sound; 9] = [
     Sound::Whoosh,
     Sound::Snap,
     Sound::Crunch,
     Sound::Chew,
     Sound::Gulp,
+    Sound::Bone,
+    Sound::Burp,
     Sound::Spit,
     Sound::Clank,
 ];
@@ -103,10 +109,11 @@ impl Speaker {
         }
     }
 
-    /// Plays a sound, each time a little higher or lower. `volume` is from 0 to 1.
-    pub fn play(&mut self, sound: Sound, volume: f32) {
+    /// Plays a sound, each time a little higher or lower. `volume` is from 0 to 1, and
+    /// `pitch` is 1 for the sound as it was made.
+    pub fn play(&mut self, sound: Sound, volume: f32, pitch: f32) {
         let samples = &bank()[sound as usize];
-        let ratio = 0.92 + 0.16 * self.random.share();
+        let ratio = pitch * (0.94 + 0.12 * self.random.share());
         // SAFETY: the samples live as long as the program, and the voices as long as the engine.
         unsafe {
             let idle = self.voices.iter().find(|voice| {
@@ -224,8 +231,12 @@ impl Mix {
 
     /// A little rough at the top, as loud as wanted, and silent at both ends.
     fn finish(mut self, rough: f32, peak: f32) -> Vec<f32> {
+        let mut middle = 0.0;
         for sample in &mut self.samples {
-            *sample = (*sample * rough).tanh();
+            // Roughness can push the wave to one side. Pull it back to the middle.
+            let now = (*sample * rough).tanh();
+            middle += (now - middle) * TAU * 25.0 / RATE as f32;
+            *sample = now - middle;
         }
         let loudest = self
             .samples
@@ -288,17 +299,37 @@ fn make(sound: Sound) -> Vec<f32> {
             mix.finish(1.3, 0.5)
         }
         Sound::Gulp => {
-            let mut mix = Mix::new(0.75);
+            let mut mix = Mix::new(0.36);
             // The throat closes, then opens with a bubble.
             mix.tone(0.0, [420.0, 95.0], 0.045, 0.075, 1.0);
             mix.noise(0.0, 350.0, 1.0, 0.04, 0.35);
             mix.tone(0.13, [150.0, 620.0], 0.07, 0.05, 0.9);
-            // The bone: small dry clicks like wood.
-            for (start, pitch) in [(0.34, 1750.0), (0.42, 2250.0), (0.53, 1500.0)] {
-                mix.tone(start, [pitch, pitch], 1.0, 0.014, 0.28);
-                mix.tone(start, [pitch * 2.6, pitch * 2.6], 1.0, 0.006, 0.12);
-            }
             mix.finish(1.2, 0.85)
+        }
+        Sound::Bone => {
+            let mut mix = Mix::new(0.32);
+            // Small dry clicks like wood.
+            for (start, pitch) in [(0.0, 1750.0), (0.08, 2250.0), (0.19, 1500.0)] {
+                mix.tone(start, [pitch, pitch], 1.0, 0.014, 0.8);
+                mix.tone(start, [pitch * 2.6, pitch * 2.6], 1.0, 0.006, 0.35);
+            }
+            mix.finish(1.2, 0.35)
+        }
+        Sound::Burp => {
+            let mut mix = Mix::new(0.62);
+            // Rough pulses through a throat that opens and closes.
+            let [mut low, mut high] = [Band::new(330.0, 2.0), Band::new(760.0, 2.5)];
+            let mut phase = 0.0f32;
+            let mut wobble = 0.0;
+            mix.add(0.0, |time, random| {
+                wobble += (random.share() * 2.0 - 1.0 - wobble) * 0.004;
+                let pitch = 96.0 - 38.0 * time / 0.6 + wobble * 420.0;
+                phase = (phase + pitch / RATE as f32) % 1.0;
+                let pulse = (1.0 - phase * 2.0) * (0.8 + 0.4 * random.share());
+                let swell = (time / 0.03).min(1.0) * ((0.6 - time) / 0.2).clamp(0.0, 1.0);
+                (low.pass(pulse) * 2.0 + high.pass(pulse) * 1.6) * swell
+            });
+            mix.finish(1.6, 0.7)
         }
         Sound::Spit => {
             let mut mix = Mix::new(0.32);
@@ -365,7 +396,7 @@ mod tests {
             return;
         };
         for _ in 0..VOICES * 2 {
-            speaker.play(Sound::Gulp, 0.0);
+            speaker.play(Sound::Gulp, 0.0, 1.0);
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
         let mut state = XAUDIO2_VOICE_STATE::default();

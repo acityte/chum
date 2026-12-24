@@ -208,6 +208,11 @@ fn ask(id: Id, only: Option<&str>, tell: impl Fn(News)) {
 
         if !open.is_empty() {
             hidden_since = None;
+            if shut {
+                // It was only hidden for a moment.
+                tell(News::Stayed(prey));
+                return;
+            }
             if start.elapsed() > GRIP && !stayed {
                 stayed = true;
                 tell(News::Stayed(prey.clone()));

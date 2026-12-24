@@ -1,6 +1,6 @@
 //! What the shark has eaten since Chum started. Pure math.
 
-use crate::programs::Id;
+use crate::stage::Pop as Label;
 
 const MB: f64 = 1024.0 * 1024.0;
 /// How long the number that rises from a meal is there.
@@ -18,7 +18,6 @@ pub fn amount(bytes: f64) -> String {
 }
 
 struct Meal {
-    id: Id,
     name: String,
     memory: u64,
 }
@@ -28,6 +27,7 @@ struct Pop {
     text: String,
     at: [f32; 2],
     age: f32,
+    big: bool,
 }
 
 #[derive(Default)]
@@ -40,9 +40,8 @@ pub struct Score {
 }
 
 impl Score {
-    pub fn eat(&mut self, id: Id, name: &str, memory: u64, at: [f32; 2]) {
+    pub fn eat(&mut self, name: &str, memory: u64, at: [f32; 2], big: bool) {
         self.meals.push(Meal {
-            id,
             name: name.to_owned(),
             memory,
         });
@@ -51,12 +50,8 @@ impl Score {
             text: format!("+{}", amount(memory as f64)),
             at,
             age: 0.0,
+            big,
         });
-    }
-
-    /// The program still runs in the tray: that was no meal.
-    pub fn undo(&mut self, id: Id) {
-        self.meals.retain(|meal| meal.id != id);
     }
 
     fn total(&self) -> f64 {
@@ -106,13 +101,18 @@ impl Score {
     }
 
     /// The rising number, its place, and how solid it is. `scale` is the pixel size.
-    pub fn pop(&self, scale: f32) -> Option<(&str, [f32; 2], f32)> {
+    pub fn pop(&self, scale: f32) -> Option<Label<'_>> {
         self.pop.as_ref().map(|pop| {
             let share = pop.age / POP;
             // Fast at first.
             let rise = 1.0 - (1.0 - share).powi(3);
             let at = [pop.at[0], pop.at[1] - scale * (12.0 + 16.0 * rise)];
-            (pop.text.as_str(), at, ((1.0 - share) * 3.0).min(1.0))
+            Label {
+                text: &pop.text,
+                at,
+                opacity: ((1.0 - share) * 3.0).min(1.0),
+                big: pop.big,
+            }
         })
     }
 }
@@ -120,13 +120,6 @@ impl Score {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn id(process: u32) -> Id {
-        Id {
-            process,
-            started: 1,
-        }
-    }
 
     fn wait(score: &mut Score, seconds: f32) {
         for _ in 0..(seconds * 100.0) as usize {
@@ -147,9 +140,9 @@ mod tests {
         assert!(score.is_empty());
         score.step(0.01);
         assert_eq!(score.eaten(), "0 MB");
-        score.eat(id(1), "Zed", 100 << 20, [0.0; 2]);
-        score.eat(id(2), "Firefox", 600 << 20, [0.0; 2]);
-        assert_eq!(score.pop(5.0).unwrap().0, "+600 MB");
+        score.eat("Zed", 100 << 20, [0.0; 2], false);
+        score.eat("Firefox", 600 << 20, [0.0; 2], true);
+        assert_eq!(score.pop(5.0).unwrap().text, "+600 MB");
         assert_eq!(score.flash(), 1.0);
         wait(&mut score, 0.1);
         assert_ne!(score.eaten(), "700 MB");
@@ -157,16 +150,5 @@ mod tests {
         assert_eq!(score.eaten(), "700 MB");
         assert_eq!(score.details(), "2 fish, biggest: Firefox");
         assert!(score.pop(5.0).is_none() && score.flash() == 0.0);
-    }
-
-    #[test]
-    fn a_program_in_the_tray_was_no_meal() {
-        let mut score = Score::default();
-        score.eat(id(1), "Zed", 100 << 20, [0.0; 2]);
-        score.eat(id(2), "Chat", 600 << 20, [0.0; 2]);
-        score.undo(id(2));
-        wait(&mut score, 3.0);
-        assert_eq!(score.eaten(), "100 MB");
-        assert_eq!(score.details(), "1 fish: Zed");
     }
 }

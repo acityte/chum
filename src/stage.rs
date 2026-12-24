@@ -63,6 +63,15 @@ const PRACTICE: [f32; 3] = [0.05, 0.36, 0.36];
 const TEXT: [f32; 3] = [0.91, 0.94, 0.96];
 const SOFT: [f32; 3] = [0.70, 0.80, 0.87];
 
+/// Rises from a meal.
+pub struct Pop<'a> {
+    pub text: &'a str,
+    pub at: [f32; 2],
+    pub opacity: f32,
+    /// For a big meal.
+    pub big: bool,
+}
+
 /// The score card.
 pub struct Card {
     pub title: &'static str,
@@ -86,7 +95,9 @@ pub struct Scene<'a> {
     pub warning: Option<&'a str>,
     pub card: Option<Card>,
     /// A number that rises from a meal, its place, and how solid it is.
-    pub pop: Option<(&'a str, [f32; 2], f32)>,
+    pub pop: Option<Pop<'a>>,
+    /// How far the picture is moved, because something heavy hit.
+    pub shake: [f32; 2],
 }
 
 pub struct Stage {
@@ -235,6 +246,9 @@ impl Stage {
         unsafe {
             self.context.BeginDraw();
             self.context.Clear(None);
+            // Whole pixels, so that the drawings stay sharp.
+            let [x, y] = scene.shake.map(f32::round);
+            self.context.SetTransform(&Matrix3x2::translation(x, y));
             let fish = self.lay_out(scene)?;
             self.draw_strips(0, fish.start);
             for (label, at, warning) in &scene.labels {
@@ -246,11 +260,13 @@ impl Stage {
             for speck in scene.specks {
                 self.draw_speck(speck);
             }
+            self.context.SetTransform(&Matrix3x2::identity());
             if let Some(card) = &scene.card {
                 self.draw_card(card)?;
             }
-            if let Some((text, at, opacity)) = scene.pop {
-                self.draw_tag(text, &self.big, at, PLATE, opacity)?;
+            if let Some(pop) = &scene.pop {
+                let tags = if pop.big { &self.huge } else { &self.big };
+                self.draw_tag(pop.text, tags, pop.at, PLATE, pop.opacity)?;
             }
             let top = [self.size[0] / 2.0, self.scale * 12.0];
             if let Some(warning) = scene.warning {
@@ -278,6 +294,7 @@ impl Stage {
             for column in 0..width {
                 let x = column as f32;
                 let y = pose.bend(x, size[0]);
+                let [above, below] = pose.bulge(x, size[0]);
                 from.push(D2D_RECT_U {
                     left: left + column,
                     top,
@@ -286,9 +303,9 @@ impl Stage {
                 });
                 to.push(D2D_RECT_F {
                     left: x,
-                    top: y,
+                    top: y - above * size[1],
                     right: x + 1.0,
-                    bottom: y + size[1],
+                    bottom: y + (1.0 + below) * size[1],
                 });
                 turned.push(matrix);
             }

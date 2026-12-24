@@ -14,6 +14,7 @@ mod pace;
 mod pose;
 mod programs;
 mod score;
+mod settings;
 mod sound;
 mod sprite;
 mod stage;
@@ -52,13 +53,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
-use bite::News;
+use bite::{News, Prey};
 use debris::Debris;
 use demo::{Demo, Mode};
 use hunt::{Cue, Hunt};
 use pace::Pace;
 use pose::Pose;
+use programs::Id;
 use score::Score;
+use settings::Settings;
 use sound::{Sound, Speaker};
 use stage::{Card, Scene, Stage};
 use swim::Swim;
@@ -122,18 +125,24 @@ fn wish(wish: Wish) {
 struct Session {
     /// For tests: the one program to show and to bite.
     only: Option<String>,
-    practice: bool,
-    muted: bool,
+    settings: Settings,
     real_score: Score,
     practice_score: Score,
 }
 
 impl Session {
     fn score(&mut self) -> &mut Score {
-        if self.practice {
+        if self.settings.practice {
             &mut self.practice_score
         } else {
             &mut self.real_score
+        }
+    }
+
+    /// Tests leave the settings of the player alone.
+    fn save(&self) {
+        if self.only.is_none() {
+            self.settings.save();
         }
     }
 }
@@ -154,6 +163,12 @@ struct Game {
     debris: Debris,
     /// A window with a question for the user.
     question: Option<HWND>,
+    /// Fish that have to come up again when the mouth is free, and if they hide.
+    sick: Vec<(Id, Prey, bool)>,
+    /// How full the belly looks. It runs after the real one.
+    belly: f32,
+    /// How hard the picture shakes, in pixels, and the time for it.
+    shake: f32,
     /// Top left corner of the screen it plays on.
     origin: [i32; 2],
     /// Length of one screen refresh.
@@ -206,7 +221,8 @@ impl Game {
         stage.draw(&Scene {
             fish: Vec::new(),
             labels: Vec::new(),
-            shark: Pose::shark(&swim, 0, 0.0),
+            shark: Pose::shark(&swim, 0, 0.0, 0.0),
+            shake: [0.0; 2],
             specks: &[],
             hint: None,
             warning: None,
@@ -220,7 +236,7 @@ impl Game {
         let debris = Debris::new(stage.scale, seed);
         let water = if demo {
             Water::demo()
-        } else if session.borrow().practice {
+        } else if session.borrow().settings.practice {
             Water::practice()
         } else {
             Water::real(session.borrow().only.clone())
@@ -249,6 +265,9 @@ impl Game {
             verdict: None,
             debris,
             question: None,
+            sick: Vec::new(),
+            belly: 0.0,
+            shake: 0.0,
             origin: [left, top],
             refresh,
             opened,
@@ -284,8 +303,9 @@ impl Game {
     fn toggle_practice(&mut self) {
         let practice = {
             let mut session = self.session.borrow_mut();
-            session.practice = !session.practice;
-            session.practice
+            session.settings.practice = !session.settings.practice;
+            session.save();
+            session.settings.practice
         };
         self.water = if practice {
             Water::practice()
@@ -300,6 +320,7 @@ impl Game {
         );
         self.hunt = Hunt::new();
         self.verdict = None;
+        self.sick.clear();
         self.say(if practice {
             "Practice: these programs are made up, nothing closes"
         } else {
@@ -310,8 +331,9 @@ impl Game {
     fn toggle_sound(&mut self) {
         let muted = {
             let mut session = self.session.borrow_mut();
-            session.muted = !session.muted;
-            session.muted
+            session.settings.muted = !session.settings.muted;
+            session.save();
+            session.settings.muted
         };
         self.say(if muted { "Sound off" } else { "Sound on" });
     }
@@ -320,32 +342,35 @@ impl Game {
         self.notice = Some((text, NOTICE_TIME));
     }
 
-    fn play(&mut self, sound: Sound, volume: f32) {
+    /// `heft` is how big the fish is: big ones sound deeper.
+    fn play(&mut self, sound: Sound, volume: f32, heft: f32) {
         if let Some(speaker) = &mut self.speaker
-            && !self.session.borrow().muted
+            && !self.session.borrow().settings.muted
         {
-            speaker.play(sound, volume * VOLUME);
+            speaker.play(sound, volume * VOLUME, 1.25 - 0.6 * heft);
         }
     }
 
     /// Bites where the player clicked, and reacts to what came of it.
     fn hunt(&mut self, seconds: f32) {
         if CLICK.take() && !self.water.is_demo() && self.hunt.lunge() {
-            self.play(Sound::Whoosh, 0.5);
+            self.play(Sound::Whoosh, 0.5, 0.4);
         }
         self.hear();
         let mouth = self.swim.mouth;
         let angle = self.swim.angle;
         let ahead = [angle.cos(), angle.sin()];
+        let heft = self.tank.held().map_or(0.0, |fish| fish.kind.heft());
         match self.hunt.step(seconds) {
+            None if self.hunt.is_resting() => self.digest(mouth, angle),
             None => {}
-            Some(Cue::Miss) => self.play(Sound::Snap, 0.6),
-            Some(Cue::Chew) => self.play(Sound::Chew, 0.35),
+            Some(Cue::Miss) => self.play(Sound::Snap, 0.6, 0.4),
+            Some(Cue::Chew) => self.play(Sound::Chew, 0.35, heft),
             Some(Cue::Reach) => {
                 if let Some((catch, bites)) = self.tank.catch(mouth, angle) {
                     self.verdict = None;
-                    self.hunt.bite(bites);
-                    self.play(Sound::Crunch, 1.0);
+                    let heft = self.tank.held().map_or(0.0, |fish| fish.kind.heft());
+                    self.hunt.bite(bites, heft);
                     self.crumble(mouth, ahead);
                     match catch {
                         Catch::Ask(id) => self.water.ask(id),
@@ -354,7 +379,6 @@ impl Game {
                 }
             }
             Some(Cue::Bite) => {
-                self.play(Sound::Crunch, 1.0);
                 self.tank.chomp();
                 self.crumble(mouth, ahead);
             }
@@ -365,23 +389,18 @@ impl Game {
                 };
                 if matches!(verdict, News::Closed | News::Shut) {
                     self.hunt.gulp();
-                    self.play(Sound::Gulp, 0.9);
-                    if let Some(fish) = self.tank.held() {
-                        let mut session = self.session.borrow_mut();
-                        session.score().eat(id, &fish.name, fish.memory, mouth);
-                    }
-                    self.tank.swallow();
-                    self.debris.bone(mouth, ahead);
-                    self.debris.bubbles(mouth, 14);
+                    self.play(Sound::Gulp, 0.9, heft);
+                    self.tank.swallow(verdict == News::Closed);
+                    self.debris.bubbles(mouth, 5);
                     return;
                 }
                 self.hunt.spit();
                 self.tank.spit(mouth, angle);
                 self.debris.bubbles(mouth, 8);
-                self.play(Sound::Spit, 0.9);
+                self.play(Sound::Spit, 0.9, heft);
                 match verdict {
                     News::Refused(reason) => {
-                        self.play(Sound::Clank, 0.7);
+                        self.play(Sound::Clank, 0.7, 0.4);
                         self.tank.refuse(id, reason);
                     }
                     News::Stayed(prey) => self.tank.warn(id, prey, false),
@@ -390,7 +409,7 @@ impl Game {
                 }
             }
             Some(Cue::GiveUp) => {
-                self.play(Sound::Spit, 0.9);
+                self.play(Sound::Spit, 0.9, heft);
                 self.hunt.spit();
                 self.tank.spit(mouth, angle);
             }
@@ -406,21 +425,61 @@ impl Game {
                 News::Asking(window) => self.question = Some(HWND(window as _)),
                 // It waits until everything is chewed.
                 news if held => self.verdict = Some(news),
-                News::Closed | News::Shut => self.tank.leave(id),
-                News::Hid(prey) => {
-                    self.session.borrow_mut().score().undo(id);
-                    self.tank.warn(id, prey, true);
+                News::Closed => self.tank.close(id),
+                News::Hid(prey) if self.tank.is_eaten(id) => self.sick.push((id, prey, true)),
+                News::Hid(prey) => self.tank.warn(id, prey, true),
+                News::Stayed(prey) if self.tank.is_eaten(id) => {
+                    self.sick.push((id, prey, false));
                 }
-                News::Stayed(_) | News::Refused(_) => {}
+                News::Shut | News::Stayed(_) | News::Refused(_) => {}
             }
         }
     }
 
-    fn crumble(&mut self, mouth: [f32; 2], ahead: [f32; 2]) {
-        if let Some(fish) = self.tank.held() {
-            self.debris.crumbs(mouth, ahead, &fish.crumbs(), 22);
-            self.debris.bubbles(mouth, 4);
+    /// What the belly gives back: the bone of a program that ended, or a whole fish whose
+    /// program still runs. Never both.
+    fn digest(&mut self, mouth: [f32; 2], angle: f32) {
+        if let Some((id, prey, hidden)) = self.sick.pop() {
+            if self.tank.cough(id) {
+                self.hunt.spit();
+                self.play(Sound::Spit, 0.9, 0.5);
+                self.debris.bubbles(mouth, 12);
+                self.tank.spit(mouth, angle);
+                self.tank.warn(id, prey, hidden);
+            }
+            return;
         }
+        let Some(meal) = self.tank.digest() else {
+            return;
+        };
+        let heft = meal.kind.heft();
+        let big = heft > 0.6;
+        self.play(Sound::Bone, 1.0, heft);
+        if big {
+            self.play(Sound::Burp, 1.0, heft - 0.3);
+            self.hunt.spit();
+            self.shake = self.stage.scale * heft;
+        }
+        self.debris
+            .bone(mouth, [angle.cos(), angle.sin()], meal.kind);
+        self.debris.bubbles(mouth, 8 + (heft * 30.0) as usize);
+        self.session
+            .borrow_mut()
+            .score()
+            .eat(&meal.name, meal.memory, mouth, big);
+    }
+
+    /// The teeth go through the fish.
+    fn crumble(&mut self, mouth: [f32; 2], ahead: [f32; 2]) {
+        let Some(fish) = self.tank.held() else {
+            return;
+        };
+        let (heft, colors) = (fish.kind.heft(), fish.crumbs());
+        self.debris.crumbs(mouth, ahead, &colors, heft);
+        self.debris.bubbles(mouth, 2 + (heft * 6.0) as usize);
+        self.play(Sound::Crunch, 0.75 + 0.35 * heft, heft);
+        // Only the big ones are felt.
+        self.shake = self.stage.scale * (heft - 0.35).max(0.0) * 2.6;
     }
 
     fn frame(&mut self, target: [f32; 2], seconds: f32, hint: Option<&str>) -> Result<()> {
@@ -440,8 +499,15 @@ impl Game {
         self.tank
             .step(own_seconds.min(seconds), self.swim.mouth, self.swim.angle);
         self.debris.step(seconds);
+        self.belly += (self.tank.belly() - self.belly) * swim::ease(9.0, seconds);
+        self.shake *= (-9.0 * seconds).exp();
+        let time = self.opened.elapsed().as_secs_f32();
+        let shake = [
+            self.shake * (time * 95.0).sin(),
+            self.shake * (time * 71.0).cos(),
+        ];
         let mut session = self.session.borrow_mut();
-        let practice = session.practice;
+        let practice = session.settings.practice;
         let score = session.score();
         score.step(seconds);
         let score = &*score;
@@ -471,12 +537,13 @@ impl Game {
                 .filter(|fish| fish.is_free())
                 .map(|fish| (fish.text(), self.tank.label_place(fish), fish.is_warning()))
                 .collect(),
-            shark: Pose::shark(&self.swim, self.hunt.jaw(), self.hunt.stretch()),
+            shark: Pose::shark(&self.swim, self.hunt.jaw(), self.hunt.stretch(), self.belly),
+            shake,
             hint: notice.or(hint),
             warning: self.tank.warning(),
             card: (!self.water.is_demo() && (practice || !score.is_empty())).then(|| Card {
                 title: if practice {
-                    "PRACTICE, NOTHING CLOSES"
+                    "PRACTICE, NOTHING CLOSES (P: for real)"
                 } else {
                     "RAM EATEN, ROUGHLY"
                 },
@@ -510,6 +577,14 @@ fn complain(message: &str) {
 
 fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
     let session = Rc::new(RefCell::new(Session {
+        settings: if only.is_some() {
+            Settings {
+                practice: false,
+                muted: false,
+            }
+        } else {
+            Settings::load()
+        },
         only,
         ..Default::default()
     }));
@@ -546,9 +621,9 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
             .is_ok()
         };
     let hint = if has_hotkey {
-        "Click bite  |  P practice  |  M mute  |  Esc hide  |  Ctrl+Shift+F9 show  |  Q quit"
+        "Click bite  |  P practice or real  |  M mute  |  Esc hide  |  Ctrl+Shift+F9 show  |  Q quit"
     } else {
-        "Click bite  |  P practice  |  M mute  |  Esc hide  |  start Chum again to show  |  Q quit"
+        "Click bite  |  P practice or real  |  M mute  |  Esc hide  |  start Chum again to show  |  Q quit"
     };
 
     let mut game = Some(Game::open(window, demo.is_some(), session.clone())?);

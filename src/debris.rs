@@ -1,10 +1,10 @@
 //! What a meal leaves behind: crumbs, bubbles and bones. Pure math.
 
+use crate::sprite::Kind;
 use crate::tank::Random;
 
 /// More than this is never on the screen.
-const MOST: usize = 300;
-const BONE_LIFE: f32 = 1.8;
+const MOST: usize = 500;
 
 /// A small square.
 pub struct Speck {
@@ -28,6 +28,7 @@ impl Speck {
 
 /// What is left of a fish.
 pub struct Bone {
+    pub kind: Kind,
     pub at: [f32; 2],
     velocity: [f32; 2],
     pub angle: f32,
@@ -36,9 +37,14 @@ pub struct Bone {
 }
 
 impl Bone {
+    /// Big ones stay longer.
+    fn life(&self) -> f32 {
+        1.6 + 1.6 * self.kind.heft()
+    }
+
     /// It gets small at the end of its life.
     pub fn zoom(&self) -> f32 {
-        ((BONE_LIFE - self.age) / 0.25).clamp(0.0, 1.0)
+        ((self.life() - self.age) / 0.25).clamp(0.0, 1.0)
     }
 }
 
@@ -66,11 +72,12 @@ impl Debris {
     }
 
     /// Pieces of a fish fly out of the mouth. `ahead` is the direction of the shark.
-    pub fn crumbs(&mut self, at: [f32; 2], ahead: [f32; 2], colors: &[[f32; 3]], count: usize) {
-        for index in 0..count {
-            let speed = self.scale * (30.0 + 70.0 * self.random.share());
+    pub fn crumbs(&mut self, at: [f32; 2], ahead: [f32; 2], colors: &[[f32; 3]], heft: f32) {
+        for index in 0..9 + (heft * 55.0) as usize {
+            let speed = self.scale * (30.0 + (55.0 + 70.0 * heft) * self.random.share());
             let [x, y] = [self.any(), self.any()];
-            let side = self.scale * if self.random.share() < 0.35 { 2.0 } else { 1.0 };
+            // A whale loses chunks.
+            let side = self.scale * (1.0 + self.random.share() * (0.8 + 3.2 * heft)).floor();
             let life = 0.45 + 0.4 * self.random.share();
             self.add(Speck {
                 at: [at[0] + x * self.scale * 4.0, at[1] + y * self.scale * 4.0],
@@ -104,13 +111,16 @@ impl Debris {
         }
     }
 
-    pub fn bone(&mut self, at: [f32; 2], ahead: [f32; 2]) {
+    pub fn bone(&mut self, at: [f32; 2], ahead: [f32; 2], kind: Kind) {
+        // Heavy ones hardly turn.
+        let light = 1.0 - 0.85 * kind.heft();
         let spin = self.any();
         self.bones.push(Bone {
+            kind,
             at,
             velocity: [ahead[0] * self.scale * 45.0, -self.scale * 22.0],
             angle: 0.0,
-            spin: spin + 1.5 * spin.signum(),
+            spin: (spin + 1.5 * spin.signum()) * light,
             age: 0.0,
         });
     }
@@ -142,7 +152,7 @@ impl Debris {
                 bone.at[axis] += bone.velocity[axis] * seconds;
             }
         }
-        self.bones.retain(|bone| bone.age < BONE_LIFE);
+        self.bones.retain(|bone| bone.age < bone.life());
     }
 }
 
@@ -153,13 +163,14 @@ mod tests {
     #[test]
     fn everything_moves_and_then_goes_away() {
         let mut debris = Debris::new(5.0, 3);
-        debris.crumbs([100.0, 100.0], [1.0, 0.0], &[[1.0, 0.0, 0.0]], 20);
+        debris.crumbs([100.0, 100.0], [1.0, 0.0], &[[1.0, 0.0, 0.0]], 0.0);
+        let crumbs = debris.specks.len();
         debris.bubbles([100.0, 100.0], 10);
-        debris.bone([100.0, 100.0], [1.0, 0.0]);
+        debris.bone([100.0, 100.0], [1.0, 0.0], Kind::Minnow);
         for _ in 0..30 {
             debris.step(0.01);
         }
-        assert_eq!(debris.specks.len(), 30);
+        assert_eq!(debris.specks.len(), crumbs + 10);
         assert!(debris.bones[0].at[0] > 100.0);
         assert!(debris.specks.iter().all(|speck| speck.opacity() > 0.0));
         for _ in 0..200 {

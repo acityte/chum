@@ -89,8 +89,8 @@ enum Manner {
 fn list() -> impl Iterator<Item = (Manner, Program)> {
     use Manner::*;
     [
-        ("Browser", 3100, Stays),
-        ("Game", 1700, Closes),
+        ("Browser", 3100, Closes),
+        ("Game", 1700, Stays),
         ("Chat", 820, Tray),
         ("Video editor", 640, Stays),
         ("Music", 410, Tray),
@@ -174,7 +174,7 @@ impl Practice {
             Manner::Stays => self.later(1.2, id, News::Stayed(Prey::default())),
             Manner::Tray => {
                 self.later(0.2, id, News::Shut);
-                self.later(4.0, id, News::Hid(Prey::default()));
+                self.later(3.0, id, News::Hid(Prey::default()));
             }
         }
     }

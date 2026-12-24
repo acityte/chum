@@ -11,6 +11,13 @@ pub enum Kind {
     Whale,
 }
 
+impl Kind {
+    /// How big a meal it is, from 0 to 1. Everything about a bite follows from this.
+    pub fn heft(self) -> f32 {
+        [0.0, 0.15, 0.3, 0.45, 0.7, 1.0][self as usize]
+    }
+}
+
 /// How a kind of fish looks and moves. Sizes and speeds are in pixels of the drawing.
 pub struct Species {
     pub size: [f32; 2],
@@ -73,9 +80,15 @@ const SHARK: [(&str, &[Coat]); 4] = [
     (include_str!("../assets/shark_2.txt"), &[BLUE]),
     (include_str!("../assets/shark_3.txt"), &[BLUE]),
 ];
-const BONE: (&str, &[Coat]) = (include_str!("../assets/bone.txt"), &[BLUE]);
+/// From a small fish to a whale.
+const BONES: [(&str, &[Coat]); 4] = [
+    (include_str!("../assets/bone_1.txt"), &[BLUE]),
+    (include_str!("../assets/bone_2.txt"), &[BLUE]),
+    (include_str!("../assets/bone_3.txt"), &[BLUE]),
+    (include_str!("../assets/bone_4.txt"), &[BLUE]),
+];
 /// How many bites each kind takes, in the order of `Kind`.
-const BITES: [u8; 6] = [1, 2, 2, 3, 3, 4];
+const BITES: [u8; 6] = [1, 2, 2, 3, 4, 6];
 /// Drawing, colors, speed and tail beat, in the order of `Kind`.
 const FISH: [(&str, &[Coat], f32, f32); 6] = [
     (include_str!("../assets/minnow.txt"), &COLORS, 22.0, 15.0),
@@ -105,7 +118,7 @@ pub fn species() -> Vec<Species> {
 pub enum Art {
     /// How far the mouth is open, from 0 to 3.
     Shark(usize),
-    Bone,
+    Bone(Kind),
     /// A kind of fish and the number of its color.
     Fish(Kind, usize, Shape),
 }
@@ -154,14 +167,14 @@ pub struct Sheet {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
-    /// The sharks, the bone, then the kinds in order. One place per color and shape.
+    /// The sharks, the bones, then the kinds in order. One place per color and shape.
     places: Vec<Vec<Place>>,
 }
 
 impl Sheet {
     pub fn new() -> Self {
         // One row per drawing, one column per color and shape.
-        let plain = SHARK.into_iter().chain([BONE]);
+        let plain = SHARK.into_iter().chain(BONES);
         let mut rows: Vec<Vec<(String, &Coat)>> = plain
             .map(|(text, coats)| vec![(text.to_owned(), &coats[0])])
             .collect();
@@ -208,10 +221,14 @@ impl Sheet {
     pub fn place(&self, art: Art) -> Place {
         match art {
             Art::Shark(jaw) => self.places[jaw][0],
-            Art::Bone => self.places[SHARK.len()][0],
+            Art::Bone(kind) => {
+                let size = [0, 0, 1, 1, 2, 3][kind as usize];
+                self.places[SHARK.len() + size][0]
+            }
             Art::Fish(kind, coat, shape) => {
                 let shapes = Shape::all(BITES[kind as usize]).count();
-                self.places[SHARK.len() + 1 + kind as usize][coat * shapes + shape.number()]
+                self.places[SHARK.len() + BONES.len() + kind as usize]
+                    [coat * shapes + shape.number()]
             }
         }
     }

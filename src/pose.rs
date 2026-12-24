@@ -28,12 +28,15 @@ pub struct Pose {
     beat: f32,
     /// How strongly the body bends, from 0 to 1.
     effort: f32,
+    /// How full the belly is, from 0 to 1.
+    belly: f32,
 }
 
 impl Pose {
     /// The shark hangs on its mouth and points where it swims. It rolls over to stay upright.
-    /// `jaw` is how far the mouth is open, `stretch` how much longer the body is.
-    pub fn shark(swim: &Swim, jaw: usize, stretch: f32) -> Self {
+    /// `jaw` is how far the mouth is open, `stretch` how much longer the body is,
+    /// `belly` how full it is.
+    pub fn shark(swim: &Swim, jaw: usize, stretch: f32, belly: f32) -> Self {
         Self {
             art: Art::Shark(jaw),
             at: swim.mouth,
@@ -43,6 +46,7 @@ impl Pose {
             zoom: 1.0,
             beat: swim.beat,
             effort: 0.35 + 0.65 * swim.effort(),
+            belly,
         }
     }
 
@@ -57,12 +61,13 @@ impl Pose {
             zoom: 1.0,
             beat: fish.beat,
             effort: 0.6,
+            belly: 0.0,
         }
     }
 
     pub fn bone(bone: &Bone) -> Self {
         Self {
-            art: Art::Bone,
+            art: Art::Bone(bone.kind),
             at: bone.at,
             pivot: [0.5, 0.5],
             flip: [1.0, 1.0],
@@ -70,6 +75,7 @@ impl Pose {
             zoom: bone.zoom(),
             beat: 0.0,
             effort: 0.0,
+            belly: 0.0,
         }
     }
 
@@ -84,6 +90,14 @@ impl Pose {
             }
             * Matrix3x2::rotation(self.angle.to_degrees())
             * Matrix3x2::translation(self.at[0], self.at[1])
+    }
+
+    /// How much higher and lower a column reaches because of the belly, as a share of the
+    /// height. It hangs down more than it sticks up.
+    pub fn bulge(&self, column: f32, width: f32) -> [f32; 2] {
+        let away = (column / width - 0.52) / 0.17;
+        let round = self.belly * (-away * away).exp();
+        [0.10 * round, 0.30 * round]
     }
 
     /// How far down a column of the drawing moves, in pixels of the drawing.
@@ -119,7 +133,7 @@ mod tests {
         let [tail, fin] = [[0.0, 20.0], [30.0, 0.0]];
         for (target, tail_side) in [([4000.0, 500.0], -1.0), ([-4000.0, 500.0], 1.0)] {
             let swim = swim_to([500.0, 500.0], target);
-            let pose = Pose::shark(&swim, 0, 0.0);
+            let pose = Pose::shark(&swim, 0, 0.0, 0.0);
             let across = land(&pose, SHARK, tail)[0] - swim.mouth[0];
             assert!(
                 across * tail_side > 200.0,
@@ -132,7 +146,7 @@ mod tests {
     #[test]
     fn nose_points_down_when_diving() {
         let swim = swim_to([500.0, 0.0], [500.0, 4000.0]);
-        let tail = land(&Pose::shark(&swim, 0, 0.0), SHARK, [0.0, 20.0]);
+        let tail = land(&Pose::shark(&swim, 0, 0.0, 0.0), SHARK, [0.0, 20.0]);
         assert!(tail[1] < swim.mouth[1] - 200.0);
     }
 
@@ -148,6 +162,7 @@ mod tests {
                 zoom: 1.0,
                 beat: 0.0,
                 effort: 0.6,
+                belly: 0.0,
             };
             let size = [40.0, 20.0];
             let nose = land(&pose, size, [40.0, 10.0]);
@@ -163,7 +178,7 @@ mod tests {
         let mut widest = 0.0f32;
         for _ in 0..500 {
             swim.step([5000.0, 0.0], 1.0 / 260.0);
-            let pose = Pose::shark(&swim, 0, 0.0);
+            let pose = Pose::shark(&swim, 0, 0.0, 0.0);
             assert!(pose.bend(65.0, 65.0).abs() < 0.001);
             widest = widest.max(pose.bend(0.0, 65.0).abs());
         }
