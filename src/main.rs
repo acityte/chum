@@ -9,6 +9,7 @@
 mod bite;
 mod debris;
 mod demo;
+mod front;
 mod hunt;
 mod pace;
 mod pose;
@@ -20,6 +21,7 @@ mod sprite;
 mod stage;
 mod swim;
 mod tank;
+mod tray;
 mod water;
 
 use std::cell::{Cell, RefCell};
@@ -44,10 +46,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST,
-    MB_ICONERROR, MSG, MessageBoxW, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow,
-    WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_QUIT,
+    FindWindowW, GetCursorPos, GetWindowThreadProcessId, HWND_TOPMOST, MA_ACTIVATEANDEAT,
+    MB_ICONERROR, MSG, MessageBoxW, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW,
+    RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_QUIT, WM_RBUTTONUP,
     WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WaitMessage,
 };
@@ -66,6 +69,7 @@ use sound::{Sound, Speaker};
 use stage::{Card, Scene, Stage};
 use swim::Swim;
 use tank::{Catch, Tank};
+use tray::{Choice, Icon, TRAY};
 use water::Water;
 
 const CLASS: PCWSTR = w!("ChumGame");
@@ -84,10 +88,15 @@ const KEYS: [(i32, VIRTUAL_KEY); 4] = [
     (HOTKEY_MUTE, VK_M),
 ];
 
+/// Shown while the player is in another program.
+const WAITING: &str = "Waiting for you. Click here to go on";
 const HINT_TIME: f32 = 5.0;
 const HINT_FADE: f32 = 0.5;
 const NOTICE_TIME: f32 = 2.5;
 const VOLUME: f32 = 0.55;
+/// Clicks do not bite for this long after the player comes, in seconds. The click that
+/// opened Chum or came back to it can be a double click.
+const SETTLE: f32 = 0.5;
 
 /// What the window was told. The window procedure only writes these down and the main
 /// loop acts on them, because Windows can call the procedure in the middle of other work.
@@ -102,6 +111,10 @@ enum Wish {
     Mute,
     /// The screens changed.
     Rebuild,
+    /// Show the menu of the icon next to the clock.
+    Menu,
+    /// The taskbar started again and lost the icon.
+    Icon,
     Quit,
 }
 
@@ -109,6 +122,10 @@ thread_local! {
     static WISH: Cell<Option<Wish>> = const { Cell::new(None) };
     /// The player clicked.
     static CLICK: Cell<bool> = const { Cell::new(false) };
+    /// The game is open, but the player is in another program.
+    static AWAY: Cell<bool> = const { Cell::new(false) };
+    /// The message that Windows sends when the taskbar started again.
+    static NEW_TASKBAR: Cell<u32> = const { Cell::new(0) };
 }
 
 fn wish(wish: Wish) {
@@ -177,6 +194,10 @@ struct Game {
     pace: Pace,
     /// The window in front when the game opened: Chum, or another one if Windows refused.
     front: HWND,
+    /// The player is in another program and the game waits.
+    away: bool,
+    /// When the player came, or came back.
+    settled: Instant,
 }
 
 impl Game {
@@ -185,6 +206,7 @@ impl Game {
         let opened = Instant::now();
         // A click from before does not count.
         CLICK.set(false);
+        AWAY.set(false);
         let mouse = mouse();
         // SAFETY: plain Win32 calls with valid arguments.
         let (monitor, screen, refresh) = unsafe {
@@ -246,10 +268,7 @@ impl Game {
             let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
             if !demo {
                 come_to_front(window);
-                // Windows can refuse to give us the keyboard. These keys work anyway.
-                for (id, key) in KEYS {
-                    let _ = RegisterHotKey(Some(window), id, MOD_NOREPEAT, key.0 as u32);
-                }
+                take_keys(window);
             }
         }
         Ok(Self {
@@ -272,28 +291,51 @@ impl Game {
             refresh,
             opened,
             pace: Pace::new(refresh),
-            // SAFETY: has no arguments.
-            front: unsafe { GetForegroundWindow() },
+            front: front::window().unwrap_or_default(),
+            away: false,
+            settled: Instant::now(),
         })
     }
 
-    /// True when the player went to another window.
-    fn is_left(&mut self, window: HWND) -> bool {
-        // SAFETY: has no arguments.
-        let front = unsafe { GetForegroundWindow() };
-        if front == window || self.front.is_invalid() {
+    /// Notices when the player goes to another program or comes back. Says if the game has
+    /// to hide, because it covers the window the player went to.
+    fn has_to_hide(&mut self, window: HWND) -> bool {
+        let Some(front) = front::window() else {
+            return false;
+        };
+        if front == window {
+            self.front = front;
+            if self.away {
+                self.away = false;
+                AWAY.set(false);
+                self.settled = Instant::now();
+                take_keys(window);
+            }
+            return false;
+        }
+        if self.front.is_invalid() {
             self.front = front;
         }
-        // No window is in front for a moment while Windows switches.
-        !front.is_invalid() && front != self.front
+        // Windows did not let Chum come to the front, and the player went nowhere.
+        if front == self.front && !self.away {
+            return false;
+        }
+        if !front::can_stay(window, front) {
+            return true;
+        }
+        if !self.away {
+            self.away = true;
+            AWAY.set(true);
+            // What the player types now is for the other program.
+            give_keys_back(window);
+        }
+        false
     }
 
     fn close(self, window: HWND) {
+        give_keys_back(window);
         // SAFETY: the window belongs to this thread.
         unsafe {
-            for (id, _) in KEYS {
-                let _ = UnregisterHotKey(Some(window), id);
-            }
             let _ = ShowWindow(window, SW_HIDE);
         }
     }
@@ -353,7 +395,8 @@ impl Game {
 
     /// Bites where the player clicked, and reacts to what came of it.
     fn hunt(&mut self, seconds: f32) {
-        if CLICK.take() && !self.water.is_demo() && self.hunt.lunge() {
+        let counts = self.settled.elapsed().as_secs_f32() > SETTLE && !self.water.is_demo();
+        if CLICK.take() && counts && self.hunt.lunge() {
             self.play(Sound::Whoosh, 0.5, 0.4);
         }
         self.hear();
@@ -539,7 +582,11 @@ impl Game {
                 .collect(),
             shark: Pose::shark(&self.swim, self.hunt.jaw(), self.hunt.stretch(), self.belly),
             shake,
-            hint: notice.or(hint),
+            hint: if self.away {
+                Some((WAITING, 1.0))
+            } else {
+                notice.or(hint)
+            },
             warning: self.tank.warning(),
             card: (!self.water.is_demo() && (practice || !score.is_empty())).then(|| Card {
                 title: if practice {
@@ -623,9 +670,12 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
     let hint = if has_hotkey {
         "Click bite  |  P practice or real  |  M mute  |  Esc hide  |  Ctrl+Shift+F9 show  |  Q quit"
     } else {
-        "Click bite  |  P practice or real  |  M mute  |  Esc hide  |  start Chum again to show  |  Q quit"
+        "Click bite  |  P practice or real  |  M mute  |  Esc hide  |  icon by the clock to show  |  Q quit"
     };
 
+    // SAFETY: the text is valid for the call.
+    NEW_TASKBAR.set(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+    let icon = demo.is_none().then(|| Icon::new(window));
     let mut game = Some(Game::open(window, demo.is_some(), session.clone())?);
     WISH.set(None);
     // Hide or quit, asked for with a key that is still down.
@@ -644,6 +694,21 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
         match next {
             Some(Wish::Quit) => break,
             Some(Wish::Open) if game.is_none() => game = reopen(window, &session),
+            Some(Wish::Open) => come_to_front(window),
+            Some(Wish::Menu) => {
+                come_to_front(window);
+                match tray::menu(window, game.is_some(), has_hotkey) {
+                    Some(Choice::Toggle) => wish(Wish::Toggle),
+                    Some(Choice::Quit) => wish(Wish::Quit),
+                    None => {}
+                }
+                continue;
+            }
+            Some(Wish::Icon) => {
+                if let Some(icon) = &icon {
+                    icon.show();
+                }
+            }
             Some(Wish::Toggle) => {
                 game = match game.take() {
                     Some(open) => {
@@ -671,8 +736,12 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
             }
             Some(Wish::Rebuild) if demo.is_none() => {
                 if let Some(open) = game.take() {
+                    let away = open.away;
                     open.close(window);
-                    game = reopen(window, &session);
+                    // Do not pull the player out of a game that just changed the screen.
+                    if !away {
+                        game = reopen(window, &session);
+                    }
                     WISH.set(None);
                 }
             }
@@ -684,7 +753,7 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
             unsafe { WaitMessage()? };
             continue;
         };
-        if demo.is_none() && on_release.is_none() && open.is_left(window) {
+        if demo.is_none() && on_release.is_none() && open.has_to_hide(window) {
             wish(Wish::Hide);
             continue;
         }
@@ -699,7 +768,11 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
             },
             None => {
                 let [x, y] = mouse();
-                [(x - open.origin[0]) as f32, (y - open.origin[1]) as f32]
+                // The shark waits at the edge while the mouse is on another screen.
+                let at = |axis: usize, mouse: i32| {
+                    ((mouse - open.origin[axis]) as f32).clamp(0.0, open.stage.size[axis])
+                };
+                [at(0, x), at(1, y)]
             }
         };
         let hint = demo.is_none().then_some(hint);
@@ -707,6 +780,9 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
         if let Some(question) = open.question.take() {
             // Step aside, so the player can answer it.
             come_to_front(question);
+            if front::window() == Some(question) && front::can_stay(window, question) {
+                continue;
+            }
             if let Some(open) = game.take() {
                 open.close(window);
             }
@@ -714,11 +790,15 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
         }
         if drawn.is_err() {
             // The graphics card was reset. Start again with a new stage.
+            let away = open.away;
             if let Some(open) = game.take() {
                 open.close(window);
             }
             if demo.is_some() {
                 break;
+            }
+            if away {
+                continue;
             }
             std::thread::sleep(Duration::from_millis(500));
             game = reopen(window, &session);
@@ -734,6 +814,25 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
     }
     // SAFETY: the window belongs to this thread.
     unsafe { DestroyWindow(window) }
+}
+
+/// Makes the keys of the game work, even if Windows does not give it the keyboard.
+fn take_keys(window: HWND) {
+    for (id, key) in KEYS {
+        // SAFETY: the window belongs to this thread.
+        unsafe {
+            let _ = RegisterHotKey(Some(window), id, MOD_NOREPEAT, key.0 as u32);
+        }
+    }
+}
+
+fn give_keys_back(window: HWND) {
+    for (id, _) in KEYS {
+        // SAFETY: the window belongs to this thread.
+        unsafe {
+            let _ = UnregisterHotKey(Some(window), id);
+        }
+    }
 }
 
 /// Puts a window in front and gives it the keyboard.
@@ -841,6 +940,12 @@ extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -
         WM_KEYDOWN if l.0 >> 30 & 1 == 1 => {}
         WM_KEYDOWN if w.0 == VK_P.0 as usize => wish(Wish::Practice),
         WM_KEYDOWN if w.0 == VK_M.0 as usize => wish(Wish::Mute),
+        // A click that only comes back to the game does not bite.
+        WM_MOUSEACTIVATE if AWAY.get() => return LRESULT(MA_ACTIVATEANDEAT as isize),
+        TRAY if l.0 as u32 == WM_LBUTTONUP => wish(Wish::Toggle),
+        TRAY if l.0 as u32 == WM_RBUTTONUP => wish(Wish::Menu),
+        TRAY => {}
+        _ if message == NEW_TASKBAR.get() => wish(Wish::Icon),
         WM_DISPLAYCHANGE => wish(Wish::Rebuild),
         WM_CLOSE => wish(Wish::Quit),
         // A fast second click comes as a double click only in windows that ask for it.
