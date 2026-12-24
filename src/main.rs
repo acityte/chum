@@ -2,9 +2,11 @@
 //!
 //! `chum` opens the game. `chum --demo 10` swims a fixed path for 10 seconds
 //! without taking the mouse or keyboard, then prints how smooth it was.
+//! `chum --only <path>` is for tests: only that program is shown and can be bitten.
 
 #![windows_subsystem = "windows"]
 
+mod bite;
 mod demo;
 mod pace;
 mod pose;
@@ -38,19 +40,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST,
     MB_ICONERROR, MSG, MessageBoxW, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow,
-    WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_QUIT, WM_SETCURSOR, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP, WaitMessage,
+    WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_QUIT,
+    WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WaitMessage,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
-use demo::Demo;
+use bite::{Jaws, News};
+use demo::{Demo, Mode};
 use pace::Pace;
 use pose::Pose;
 use programs::Scanner;
 use stage::{Scene, Stage};
 use swim::Swim;
-use tank::Tank;
+use tank::{Catch, Tank};
 
 const CLASS: PCWSTR = w!("ChumGame");
 /// Sent by a second start of Chum: open the game that already runs.
@@ -59,6 +62,8 @@ const HOTKEY_TOGGLE: i32 = 1;
 const HOTKEY_HIDE: i32 = 2;
 const HOTKEY_QUIT: i32 = 3;
 
+/// How long the mouth stays open after a click, to reach a fish.
+const BITE_TIME: f32 = 0.3;
 const HINT_TIME: f32 = 5.0;
 const HINT_FADE: f32 = 0.5;
 
@@ -76,6 +81,8 @@ enum Wish {
 
 thread_local! {
     static WISH: Cell<Option<Wish>> = const { Cell::new(None) };
+    /// The player clicked.
+    static CLICK: Cell<bool> = const { Cell::new(false) };
 }
 
 fn wish(wish: Wish) {
@@ -93,6 +100,11 @@ struct Game {
     tank: Tank,
     /// Looks for open programs. The demo has a fixed set instead.
     scanner: Option<Scanner>,
+    jaws: Jaws,
+    /// Time until the mouth closes again.
+    biting: f32,
+    /// A window with a question for the user.
+    question: Option<HWND>,
     /// Top left corner of the screen it plays on.
     origin: [i32; 2],
     /// Length of one screen refresh.
@@ -105,8 +117,10 @@ struct Game {
 
 impl Game {
     /// Opens over the screen with the mouse on it.
-    fn open(window: HWND, demo: bool) -> Result<Self> {
+    fn open(window: HWND, demo: bool, only: Option<String>) -> Result<Self> {
         let opened = Instant::now();
+        // A click from before does not count.
+        CLICK.set(false);
         let mouse = mouse();
         // SAFETY: plain Win32 calls with valid arguments.
         let (monitor, screen, refresh) = unsafe {
@@ -143,8 +157,9 @@ impl Game {
         stage.draw(&Scene {
             fish: Vec::new(),
             labels: Vec::new(),
-            shark: Pose::shark(&swim),
+            shark: Pose::shark(&swim, false),
             hint: None,
+            warning: None,
         })?;
         let seed = std::time::UNIX_EPOCH
             .elapsed()
@@ -154,7 +169,7 @@ impl Game {
             tank.update(&Demo::programs());
             None
         } else {
-            Some(Scanner::start())
+            Some(Scanner::start(only.clone()))
         };
         // SAFETY: the window belongs to this thread.
         unsafe {
@@ -172,6 +187,9 @@ impl Game {
             swim,
             tank,
             scanner,
+            jaws: Jaws::new(only),
+            biting: 0.0,
+            question: None,
             origin: [left, top],
             refresh,
             opened,
@@ -202,12 +220,43 @@ impl Game {
         }
     }
 
+    /// Bites where the player clicked, and reacts to what came of earlier bites.
+    fn hunt(&mut self, seconds: f32) {
+        self.biting = (self.biting - seconds).max(0.0);
+        // The demo has only made-up programs.
+        if CLICK.take() && self.scanner.is_some() {
+            self.biting = BITE_TIME;
+        }
+        if self.biting > 0.0
+            && let Some(catch) = self.tank.catch(self.swim.mouth)
+        {
+            self.biting = 0.0;
+            match catch {
+                Catch::Ask(id) => self.jaws.ask(id),
+                Catch::Force(id, prey) => self.jaws.force(id, prey),
+            }
+        }
+        while let Some((id, news)) = self.jaws.news() {
+            match news {
+                News::Closed => self.tank.eat(id),
+                News::Refused(reason) => self.tank.refuse(id, reason),
+                News::Stayed(prey) => self.tank.escape(id, prey, false),
+                News::Hid(prey) => self.tank.escape(id, prey, true),
+                News::Asking(window) => {
+                    self.tank.release(id);
+                    self.question = Some(HWND(window as _));
+                }
+            }
+        }
+    }
+
     fn frame(&mut self, target: [f32; 2], seconds: f32, hint: Option<&str>) -> Result<()> {
         self.swim.step(target, seconds);
         if let Some(programs) = self.scanner.as_ref().and_then(Scanner::take) {
             self.tank.update(&programs);
         }
-        self.tank.step(seconds);
+        self.hunt(seconds);
+        self.tank.step(seconds, self.swim.mouth);
 
         let left = HINT_TIME - self.opened.elapsed().as_secs_f32();
         let hint = hint
@@ -218,20 +267,23 @@ impl Game {
             fish: fish.iter().map(Pose::fish).collect(),
             labels: fish
                 .iter()
-                .map(|fish| (fish.label.as_str(), self.tank.label_place(fish)))
+                .filter(|fish| fish.is_free())
+                .map(|fish| (fish.text(), self.tank.label_place(fish), fish.is_warning()))
                 .collect(),
-            shark: Pose::shark(&self.swim),
+            shark: Pose::shark(&self.swim, self.biting > 0.0),
             hint,
+            warning: self.tank.warning(),
         })
     }
 }
 
 fn main() {
-    let demo = match Demo::from_args(std::env::args().skip(1)) {
-        Ok(demo) => demo,
+    let (demo, only) = match Mode::from_args(std::env::args().skip(1)) {
+        Ok(Mode::Game(only)) => (None, only),
+        Ok(Mode::Demo(demo)) => (Some(demo), None),
         Err(message) => return complain(&message),
     };
-    if let Err(error) = run(demo) {
+    if let Err(error) = run(demo, only) {
         complain(&format!("Chum can't start.\n\n{}", error.message()));
     }
 }
@@ -243,7 +295,7 @@ fn complain(message: &str) {
     }
 }
 
-fn run(mut demo: Option<Demo>) -> Result<()> {
+fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
     // SAFETY: called once, before any window exists.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -274,12 +326,12 @@ fn run(mut demo: Option<Demo>) -> Result<()> {
             .is_ok()
         };
     let hint = if has_hotkey {
-        "Esc hide  |  Ctrl+Shift+F9 show  |  Q quit"
+        "Click bite  |  Esc hide  |  Ctrl+Shift+F9 show  |  Q quit"
     } else {
-        "Esc hide  |  start Chum again to show  |  Q quit"
+        "Click bite  |  Esc hide  |  start Chum again to show  |  Q quit"
     };
 
-    let mut game = Some(Game::open(window, demo.is_some())?);
+    let mut game = Some(Game::open(window, demo.is_some(), only.clone())?);
     WISH.set(None);
     // Hide or quit, asked for with a key that is still down.
     let mut on_release = None;
@@ -296,14 +348,14 @@ fn run(mut demo: Option<Demo>) -> Result<()> {
         }
         match next {
             Some(Wish::Quit) => break,
-            Some(Wish::Open) if game.is_none() => game = reopen(window),
+            Some(Wish::Open) if game.is_none() => game = reopen(window, &only),
             Some(Wish::Toggle) => {
                 game = match game.take() {
                     Some(open) => {
                         open.close(window);
                         None
                     }
-                    None => reopen(window),
+                    None => reopen(window, &only),
                 };
                 WISH.set(None);
             }
@@ -315,7 +367,7 @@ fn run(mut demo: Option<Demo>) -> Result<()> {
             Some(Wish::Rebuild) if demo.is_none() => {
                 if let Some(open) = game.take() {
                     open.close(window);
-                    game = reopen(window);
+                    game = reopen(window, &only);
                     WISH.set(None);
                 }
             }
@@ -346,7 +398,16 @@ fn run(mut demo: Option<Demo>) -> Result<()> {
             }
         };
         let hint = demo.is_none().then_some(hint);
-        if open.frame(target, seconds, hint).is_err() {
+        let drawn = open.frame(target, seconds, hint);
+        if let Some(question) = open.question.take() {
+            // Step aside, so the player can answer it.
+            come_to_front(question);
+            if let Some(open) = game.take() {
+                open.close(window);
+            }
+            continue;
+        }
+        if drawn.is_err() {
             // The graphics card was reset. Start again with a new stage.
             if let Some(open) = game.take() {
                 open.close(window);
@@ -355,7 +416,7 @@ fn run(mut demo: Option<Demo>) -> Result<()> {
                 break;
             }
             std::thread::sleep(Duration::from_millis(500));
-            game = reopen(window);
+            game = reopen(window, &only);
             WISH.set(None);
         }
     }
@@ -370,7 +431,7 @@ fn run(mut demo: Option<Demo>) -> Result<()> {
     unsafe { DestroyWindow(window) }
 }
 
-/// Puts the window in front and gives it the keyboard.
+/// Puts a window in front and gives it the keyboard.
 fn come_to_front(window: HWND) {
     // Windows only lets the program with the latest input do this. An empty mouse event,
     // which moves and clicks nothing, makes that us. PowerToys does the same.
@@ -378,7 +439,7 @@ fn come_to_front(window: HWND) {
         r#type: INPUT_MOUSE,
         ..Default::default()
     };
-    // SAFETY: the window belongs to this thread and the size matches the structure.
+    // SAFETY: the size matches the structure; a window that is gone only makes this fail.
     unsafe {
         SendInput(&[nothing], size_of::<INPUT>() as i32);
         let _ = SetForegroundWindow(window);
@@ -386,8 +447,8 @@ fn come_to_front(window: HWND) {
 }
 
 /// Opens the game again. If that fails it stays hidden; the hotkey tries again.
-fn reopen(window: HWND) -> Option<Game> {
-    let game = Game::open(window, false).ok();
+fn reopen(window: HWND, only: &Option<String>) -> Option<Game> {
+    let game = Game::open(window, false, only.clone()).ok();
     if game.is_none() {
         // SAFETY: the window belongs to this thread.
         unsafe {
@@ -471,6 +532,8 @@ extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -
         WM_KEYDOWN if w.0 == VK_Q.0 as usize => wish(Wish::Quit),
         WM_DISPLAYCHANGE => wish(Wish::Rebuild),
         WM_CLOSE => wish(Wish::Quit),
+        // A fast second click comes as a double click only in windows that ask for it.
+        WM_LBUTTONDOWN => CLICK.set(true),
         // The shark is the mouse pointer.
         WM_SETCURSOR => unsafe {
             SetCursor(None);

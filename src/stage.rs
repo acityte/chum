@@ -54,14 +54,20 @@ const FORMAT: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT {
     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
 };
 
+/// Colors behind text.
+const PLATE: [f32; 3] = [0.075, 0.1, 0.18];
+const WARNING: [f32; 3] = [0.62, 0.12, 0.17];
+
 /// Everything in one frame, from back to front.
 pub struct Scene<'a> {
     pub fish: Vec<Pose>,
-    /// Text and the place of its middle.
-    pub labels: Vec<(&'a str, [f32; 2])>,
+    /// Text, the place of its middle, and whether it is a warning.
+    pub labels: Vec<(&'a str, [f32; 2], bool)>,
     pub shark: Pose,
     /// Text at the top and how solid it is, from 0 to 1.
     pub hint: Option<(&'a str, f32)>,
+    /// A warning at the top. It takes the place of the hint.
+    pub warning: Option<&'a str>,
 }
 
 pub struct Stage {
@@ -209,14 +215,17 @@ impl Stage {
             self.context.Clear(None);
             let fish = self.lay_out(scene)?;
             self.draw_strips(0, fish.start);
-            for (label, at) in &scene.labels {
-                self.draw_tag(label, &self.small, *at, 1.0)?;
+            for (label, at, warning) in &scene.labels {
+                let plate = if *warning { WARNING } else { PLATE };
+                self.draw_tag(label, &self.small, *at, plate, 1.0)?;
             }
             // The shark swims in front of everything.
             self.draw_strips(fish.start, fish.end);
-            if let Some((hint, opacity)) = scene.hint {
-                let at = [self.size[0] / 2.0, self.scale * 12.0];
-                self.draw_tag(hint, &self.big, at, opacity)?;
+            let top = [self.size[0] / 2.0, self.scale * 12.0];
+            if let Some(warning) = scene.warning {
+                self.draw_tag(warning, &self.big, top, WARNING, 1.0)?;
+            } else if let Some((hint, opacity)) = scene.hint {
+                self.draw_tag(hint, &self.big, top, PLATE, opacity)?;
             }
             self.context.EndDraw(None, None)?;
             self.chain.Present(1, DXGI_PRESENT(0)).ok()
@@ -289,16 +298,23 @@ impl Stage {
     }
 
     /// Text on a dark plate, with its middle at `at`.
-    unsafe fn draw_tag(&self, text: &str, tags: &Tags, at: [f32; 2], opacity: f32) -> Result<()> {
+    unsafe fn draw_tag(
+        &self,
+        text: &str,
+        tags: &Tags,
+        at: [f32; 2],
+        [r, g, b]: [f32; 3],
+        opacity: f32,
+    ) -> Result<()> {
         let Tag { layout, size } = tags.get(text)?;
         unsafe {
             let left = (at[0] - size[0] / 2.0).round();
             let top = (at[1] - size[1] / 2.0).round();
             let [side, above] = [tags.font_size * 0.6, tags.font_size * 0.17];
             self.brush.SetColor(&D2D1_COLOR_F {
-                r: 0.075,
-                g: 0.1,
-                b: 0.18,
+                r,
+                g,
+                b,
                 a: 0.92 * opacity,
             });
             self.context.FillRectangle(

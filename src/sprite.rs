@@ -62,7 +62,11 @@ const COLORS: [Coat; 6] = [
     [[44, 92, 52], [66, 130, 66], [106, 172, 88], [164, 212, 130]],
 ];
 
-const SHARK: (&str, &[Coat]) = (include_str!("../assets/shark.txt"), &[BLUE]);
+/// The shark, and the shark with its mouth open. Both have the same size.
+const SHARK: [(&str, &[Coat]); 2] = [
+    (include_str!("../assets/shark.txt"), &[BLUE]),
+    (include_str!("../assets/shark_bite.txt"), &[BLUE]),
+];
 /// Drawing, colors, speed and tail beat, in the order of `Kind`.
 const FISH: [(&str, &[Coat], f32, f32); 6] = [
     (include_str!("../assets/minnow.txt"), &COLORS, 22.0, 15.0),
@@ -89,6 +93,7 @@ pub fn species() -> Vec<Species> {
 #[derive(Clone, Copy)]
 pub enum Art {
     Shark,
+    SharkBite,
     /// A kind of fish and the number of its color.
     Fish(Kind, usize),
 }
@@ -101,14 +106,14 @@ pub struct Sheet {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
-    /// The shark first, then the kinds in order. One place per color.
+    /// The two sharks first, then the kinds in order. One place per color.
     places: Vec<Vec<Place>>,
 }
 
 impl Sheet {
     pub fn new() -> Self {
         let fish = FISH.iter().map(|(text, coats, _, _)| (*text, *coats));
-        let drawings: Vec<(&str, &[Coat])> = std::iter::once(SHARK).chain(fish).collect();
+        let drawings: Vec<(&str, &[Coat])> = SHARK.into_iter().chain(fish).collect();
         // One row per drawing, one column per color, with an empty pixel between them.
         let mut places = Vec::new();
         let [mut width, mut height] = [0, 0];
@@ -140,7 +145,8 @@ impl Sheet {
     pub fn place(&self, art: Art) -> Place {
         match art {
             Art::Shark => self.places[0][0],
-            Art::Fish(kind, coat) => self.places[1 + kind as usize][coat],
+            Art::SharkBite => self.places[1][0],
+            Art::Fish(kind, coat) => self.places[2 + kind as usize][coat],
         }
     }
 }
@@ -162,6 +168,8 @@ fn color(letter: char, [darkest, dark, base, light]: &Coat) -> Option<[u8; 3]> {
         'w' => [243, 246, 243],
         's' => [190, 206, 216],
         'g' => [150, 170, 186],
+        // Inside of the mouth.
+        'r' => [92, 34, 52],
         // Glint in the eye.
         't' => [255, 255, 255],
         _ => return None,
@@ -218,6 +226,13 @@ mod tests {
                 assert!((0..height).all(|y| alpha(left + width, top + y) == 0));
             }
         }
+    }
+
+    #[test]
+    fn the_open_mouth_belongs_to_the_same_shark() {
+        let sheet = Sheet::new();
+        let [closed, open] = [Art::Shark, Art::SharkBite].map(|art| sheet.place(art));
+        assert_eq!(closed[2..], open[2..]);
     }
 
     #[test]

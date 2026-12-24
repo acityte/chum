@@ -1,6 +1,7 @@
 //! Which programs are open, what they are called and how much memory they use.
 //!
 //! This only looks. It opens other programs with the right to read basic facts and nothing else.
+//! Closing them is in `bite.rs`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -34,7 +35,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow,
-    GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, WS_EX_TOOLWINDOW,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, GUID, HSTRING, PWSTR, w};
 
@@ -68,12 +70,13 @@ pub struct Scanner {
 }
 
 impl Scanner {
-    pub fn start() -> Self {
+    /// `only` is for tests: the one program to show, by its path in lower case.
+    pub fn start(only: Option<String>) -> Self {
         let (send, found) = mpsc::channel();
         let (stop, stopped) = mpsc::channel::<()>();
         std::thread::spawn(move || {
             let mut names = HashMap::new();
-            while send.send(scan(&mut names)).is_ok() {
+            while send.send(scan(&mut names, only.as_deref())).is_ok() {
                 if stopped.recv_timeout(EVERY) != Err(RecvTimeoutError::Timeout) {
                     break;
                 }
@@ -98,29 +101,83 @@ struct Process {
     memory: u64,
 }
 
-struct Window {
+#[derive(Clone)]
+pub struct Window {
+    pub handle: isize,
     process: u32,
     title: String,
     /// The window belongs to a Store app, which another process shows for it.
-    store: bool,
+    pub store: bool,
 }
 
-fn scan(names: &mut HashMap<Id, Option<String>>) -> Vec<Program> {
+/// One program at this moment, with everything a bite needs to know.
+pub struct Target {
+    /// All processes and their paths in lower case. The main one is first.
+    pub members: Vec<(Id, String)>,
+    pub windows: Vec<Window>,
+}
+
+/// Looks at the program with this main process again. `None` if it has no window anymore.
+pub fn target(id: Id) -> Option<Target> {
+    let windows = windows();
+    let processes = processes();
+    let group = group(&processes, &windows, std::process::id())
+        .into_iter()
+        .find(|group| group.root.id == id)?;
+    let mut members: Vec<_> = group
+        .members
+        .iter()
+        .map(|process| (process.id, process.path.clone()))
+        .collect();
+    members.sort_by_key(|(member, _)| *member != id);
+    Some(Target {
+        members,
+        windows: group.windows.into_iter().cloned().collect(),
+    })
+}
+
+/// Is this window still there for the user?
+pub fn is_open(window: &Window) -> bool {
+    open_window(HWND(window.handle as _)).is_some_and(|now| now.process == window.process)
+}
+
+/// All windows with a title that these processes show, including dialogs.
+pub fn shown_by(processes: &[u32]) -> Vec<isize> {
+    top_windows()
+        .into_iter()
+        .filter(|window| processes.contains(&owner(*window)))
+        // SAFETY: only reads; a window that is gone has no title.
+        .filter(|window| unsafe {
+            IsWindowVisible(*window).as_bool() && GetWindowTextLengthW(*window) > 0
+        })
+        .filter(|window| !is_cloaked(*window))
+        .map(|window| window.0 as isize)
+        .collect()
+}
+
+/// The path in lower case, if exactly this process still runs.
+pub fn path_of(id: Id) -> Option<String> {
+    let now = process(id.process, 0, "");
+    (now.id == id && id.started != 0).then_some(now.path)
+}
+
+fn scan(names: &mut HashMap<Id, Option<String>>, only: Option<&str>) -> Vec<Program> {
     let _com = Com::new();
     let windows = windows();
     let processes = processes();
     group(&processes, &windows, std::process::id())
         .into_iter()
+        .filter(|group| only.is_none_or(|only| only == group.root.path))
         .map(|group| {
             let root = group.root;
-            let title = &group.window.title;
+            let title = &group.windows[0].title;
             let name = if is_host(&root.path) {
                 title.clone()
             } else {
                 let known = names.entry(root.id).or_insert_with(|| {
                     // The frame of a Store app has the only other good name.
                     app_name(root.id.process)
-                        .or_else(|| group.window.store.then(|| title.clone()))
+                        .or_else(|| group.windows[0].store.then(|| title.clone()))
                         .or_else(|| described_name(&root.file))
                 });
                 known
@@ -138,7 +195,9 @@ fn scan(names: &mut HashMap<Id, Option<String>>) -> Vec<Program> {
 
 struct Group<'a> {
     root: &'a Process,
-    window: &'a Window,
+    /// Front to back.
+    windows: Vec<&'a Window>,
+    members: Vec<&'a Process>,
     memory: u64,
 }
 
@@ -159,21 +218,23 @@ fn group<'a>(processes: &'a [Process], windows: &'a [Window], own: u32) -> Vec<G
             continue;
         };
         let root = root(process);
-        if window.process == own
-            || stem(&root.path) == "explorer"
-            || groups.iter().any(|group| group.root.id == root.id)
-        {
+        if window.process == own || stem(&root.path) == "explorer" {
             continue;
         }
-        groups.push(Group {
-            root,
-            window,
-            memory: 0,
-        });
+        match groups.iter_mut().find(|group| group.root.id == root.id) {
+            Some(group) => group.windows.push(window),
+            None => groups.push(Group {
+                root,
+                windows: vec![window],
+                members: Vec::new(),
+                memory: 0,
+            }),
+        }
     }
     for process in processes {
         let root = root(process);
         if let Some(group) = groups.iter_mut().find(|group| group.root.id == root.id) {
+            group.members.push(process);
             group.memory += process.memory;
         }
     }
@@ -261,13 +322,17 @@ fn capitalized(name: &str) -> String {
 
 /// Every window a person would call open, front to back.
 fn windows() -> Vec<Window> {
+    top_windows().into_iter().filter_map(open_window).collect()
+}
+
+fn top_windows() -> Vec<HWND> {
     unsafe extern "system" fn add(window: HWND, list: LPARAM) -> BOOL {
         // SAFETY: `list` is the vector below, which outlives the call to `EnumWindows`.
-        let list = unsafe { &mut *(list.0 as *mut Vec<Window>) };
-        list.extend(open_window(window));
+        let list = unsafe { &mut *(list.0 as *mut Vec<HWND>) };
+        list.push(window);
         true.into()
     }
-    let mut list: Vec<Window> = Vec::new();
+    let mut list: Vec<HWND> = Vec::new();
     // SAFETY: the callback matches the pointer passed with it.
     unsafe {
         let _ = EnumWindows(Some(add), LPARAM(&raw mut list as isize));
@@ -294,27 +359,37 @@ fn open_window(window: HWND) -> Option<Window> {
         let length = GetClassNameW(window, &mut text) as usize;
         let class = String::from_utf16_lossy(&text[..length]);
         let store = class == "ApplicationFrameWindow";
-        if store || class == "Windows.UI.Core.CoreWindow" {
-            // Windows keeps closed Store apps around and only hides them.
-            let mut cloaked = 0u32;
-            let _ = DwmGetWindowAttribute(
-                window,
-                DWMWA_CLOAKED,
-                (&raw mut cloaked).cast(),
-                size_of::<u32>() as u32,
-            );
-            if cloaked != 0 && !on_another_desktop(window) {
-                return None;
-            }
+        // Windows keeps closed Store apps around and only hides them.
+        if (store || class == "Windows.UI.Core.CoreWindow")
+            && is_cloaked(window)
+            && !on_another_desktop(window)
+        {
+            return None;
         }
         let frame = owner(window);
         let process = if store { inside(window, frame)? } else { frame };
         Some(Window {
+            handle: window.0 as isize,
             process,
             title,
             store,
         })
     }
+}
+
+/// Windows keeps some windows running without showing them.
+fn is_cloaked(window: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: `cloaked` is as long as stated.
+    unsafe {
+        let _ = DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        );
+    }
+    cloaked != 0
 }
 
 /// Is the window on a virtual desktop that is not in front now? Windows hides those the
@@ -368,10 +443,10 @@ fn inside(window: HWND, frame: u32) -> Option<u32> {
 
 /// COM for the time of one scan. In between, this thread sleeps and could not answer
 /// the messages that Windows sends to threads with COM.
-struct Com(bool);
+pub struct Com(bool);
 
 impl Com {
-    fn new() -> Self {
+    pub fn new() -> Self {
         // SAFETY: `drop` undoes this on the same thread if it worked.
         Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
     }
@@ -387,7 +462,7 @@ impl Drop for Com {
 }
 
 /// Closes a handle when it goes out of scope.
-struct Owned(HANDLE);
+pub struct Owned(pub HANDLE);
 
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -454,14 +529,18 @@ fn process(number: u32, parent: u32, file: &str) -> Process {
             process.file = String::from_utf16_lossy(&path[..length as usize]);
             process.path = process.file.to_lowercase();
         }
-        let [mut started, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
-        if GetProcessTimes(handle.0, &mut started, &mut ended, &mut kernel, &mut user).is_ok() {
-            process.id.started =
-                (started.dwHighDateTime as u64) << 32 | started.dwLowDateTime as u64;
-        }
+        process.id.started = start_time(&handle).unwrap_or(0);
         process.memory = memory(handle.0);
     }
     process
+}
+
+/// When a process started. Together with its number this names it for good.
+pub fn start_time(process: &Owned) -> Option<u64> {
+    let [mut started, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: the handle is open and all four times are valid for the call.
+    unsafe { GetProcessTimes(process.0, &mut started, &mut ended, &mut kernel, &mut user) }.ok()?;
+    Some((started.dwHighDateTime as u64) << 32 | started.dwLowDateTime as u64)
 }
 
 /// The memory in use that no other process shares.
@@ -542,6 +621,23 @@ fn described_name(path: &str) -> Option<String> {
     }
 }
 
+/// Helpers for the tests of `bite.rs`.
+#[cfg(test)]
+pub fn id_of(number: u32) -> Id {
+    process(number, 0, "").id
+}
+
+#[cfg(test)]
+pub fn all() -> Vec<(Id, String)> {
+    let list = processes().into_iter();
+    list.map(|process| (process.id, process.path)).collect()
+}
+
+#[cfg(test)]
+pub fn now() -> Vec<Program> {
+    scan(&mut HashMap::new(), None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,6 +657,7 @@ mod tests {
 
     fn window(process: u32) -> Window {
         Window {
+            handle: 0,
             process,
             title: "Title".into(),
             store: false,
@@ -686,7 +783,7 @@ mod tests {
     #[ignore = "prints the open programs of this PC"]
     fn list_programs() {
         let start = std::time::Instant::now();
-        let programs = scan(&mut HashMap::new());
+        let programs = scan(&mut HashMap::new(), None);
         let time = start.elapsed();
         for program in programs {
             println!(

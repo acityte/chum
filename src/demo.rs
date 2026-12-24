@@ -10,14 +10,26 @@ pub struct Demo {
     frames: Vec<Instant>,
 }
 
-impl Demo {
+/// What to start.
+pub enum Mode {
+    /// The game. For tests it can be limited to one program, by its path in lower case:
+    /// nothing else is shown and nothing else can be bitten.
+    Game(Option<String>),
+    Demo(Demo),
+}
+
+impl Mode {
     /// Reads the arguments. No arguments means the real game.
-    pub fn from_args(mut args: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
-        const USAGE: &str = "Usage: chum [--demo <1 to 600 seconds>]";
+    pub fn from_args(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
+        const USAGE: &str =
+            "Usage: chum [--demo <1 to 600 seconds> | --only <full path of a program>]";
         match (args.next().as_deref(), args.next(), args.next()) {
-            (None, _, _) => Ok(None),
+            (None, _, _) => Ok(Self::Game(None)),
+            (Some("--only"), Some(path), None) if path.contains(":\\") => {
+                Ok(Self::Game(Some(path.to_lowercase())))
+            }
             (Some("--demo"), Some(seconds), None) => match seconds.parse::<f32>() {
-                Ok(seconds) if (1.0..=600.0).contains(&seconds) => Ok(Some(Self {
+                Ok(seconds) if (1.0..=600.0).contains(&seconds) => Ok(Self::Demo(Demo {
                     seconds,
                     clock: 0.0,
                     frames: Vec::new(),
@@ -27,7 +39,9 @@ impl Demo {
             _ => Err(USAGE.into()),
         }
     }
+}
 
+impl Demo {
     /// A full tank that is the same on every PC.
     pub fn programs() -> Vec<Program> {
         [
@@ -119,20 +133,24 @@ fn summary(gaps: &[f32], refresh: f32) -> String {
 mod tests {
     use super::*;
 
-    fn read(args: &[&str]) -> Result<Option<Demo>, String> {
-        Demo::from_args(args.iter().map(|arg| arg.to_string()))
+    fn read(args: &[&str]) -> Result<Mode, String> {
+        Mode::from_args(args.iter().map(|arg| arg.to_string()))
     }
 
     #[test]
     fn arguments() {
-        assert!(read(&[]).unwrap().is_none());
-        assert_eq!(read(&["--demo", "10"]).unwrap().unwrap().seconds, 10.0);
+        assert!(matches!(read(&[]), Ok(Mode::Game(None))));
+        assert!(matches!(read(&["--demo", "10"]), Ok(Mode::Demo(demo)) if demo.seconds == 10.0));
+        let only = read(&["--only", r"C:\Dummy.exe"]);
+        assert!(matches!(only, Ok(Mode::Game(Some(path))) if path == r"c:\dummy.exe"));
         for bad in [
             &["--demo"][..],
             &["--demo", "0"],
             &["--demo", "NaN"],
             &["--demo", "5", "x"],
             &["--help"],
+            &["--only"],
+            &["--only", "dummy.exe"],
         ] {
             assert!(read(bad).is_err(), "{bad:?}");
         }
