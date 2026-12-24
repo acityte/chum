@@ -6,6 +6,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, IsIconic, IsWindowVisible,
 };
 
+use crate::programs;
+
 /// Parts of Windows that come in front only for a moment, or that lie below everything:
 /// the desktop, the taskbar, Start and search, the quick settings, the task switcher and
 /// the screenshot tool.
@@ -69,6 +71,36 @@ fn judge(class: &str, same_screen: bool, is_gone: bool) -> Place {
 pub fn is_gone(window: HWND) -> bool {
     // SAFETY: as above.
     unsafe { !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() }
+}
+
+/// A program on another screen that the player is in.
+pub struct Beside {
+    window: HWND,
+    process: u32,
+    /// All windows there were when the player went there.
+    known: Vec<HWND>,
+}
+
+impl Beside {
+    /// `None` for windows that come and go, like dialogs and the box of a launcher.
+    pub fn new(window: HWND) -> Option<Self> {
+        programs::open_window(window)?;
+        Some(Self {
+            window,
+            process: programs::owner(window),
+            known: programs::top_windows(),
+        })
+    }
+
+    pub fn is(&self, window: HWND) -> bool {
+        self.window == window
+    }
+
+    /// Did Windows choose `next` by itself, because the player closed or minimized the
+    /// other program? A new window, or one of the same program, came for a reason.
+    pub fn gave_way_to(&self, next: HWND) -> bool {
+        is_gone(self.window) && self.known.contains(&next) && programs::owner(next) != self.process
+    }
 }
 
 #[cfg(test)]

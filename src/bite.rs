@@ -155,12 +155,12 @@ fn ask(id: Id, only: Option<&str>, tell: impl Fn(News)) {
     let numbers: Vec<u32> = prey.0.iter().map(|id| id.process).collect();
     let before = programs::shown_by(&numbers);
 
-    let enabled = |window: isize| {
-        // SAFETY: only reads; a window that is gone counts as not enabled.
-        unsafe { IsWindowEnabled(HWND(window as _)) }.as_bool()
-    };
     // A window that waits for an answer to a question can't close.
-    if let Some(window) = target.windows.iter().find(|window| !enabled(window.handle)) {
+    if let Some(window) = target
+        .windows
+        .iter()
+        .find(|window| !is_enabled(window.handle))
+    {
         tell(News::Asking(question(window.handle)));
         return;
     }
@@ -194,7 +194,7 @@ fn ask(id: Id, only: Option<&str>, tell: impl Fn(News)) {
             .find(|window| !before.contains(window));
         let locked = open
             .iter()
-            .find(|window| !enabled(window.handle))
+            .find(|window| !is_enabled(window.handle))
             .map(|window| question(window.handle));
         let asked = new.or(locked);
         if let Some(window) = asked
@@ -236,6 +236,11 @@ fn ask(id: Id, only: Option<&str>, tell: impl Fn(News)) {
     }
 }
 
+fn is_enabled(window: isize) -> bool {
+    // SAFETY: only reads; a window that is gone counts as not enabled.
+    unsafe { IsWindowEnabled(HWND(window as _)) }.as_bool()
+}
+
 /// The window with the question that locks `window`.
 fn question(window: isize) -> isize {
     // SAFETY: only reads.
@@ -244,6 +249,13 @@ fn question(window: isize) -> isize {
 }
 
 fn force(prey: &Prey, only: Option<&str>) -> News {
+    // A question that came late, long after the first bite. Its answer may save work.
+    let _com = Com::new();
+    let numbers: Vec<u32> = prey.0.iter().map(|id| id.process).collect();
+    let asks = |window: &programs::Window| !is_enabled(window.handle);
+    if let Some(window) = programs::windows_of(&numbers).into_iter().find(asks) {
+        return News::Asking(question(window.handle));
+    }
     let rights = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
     // Look at all of them before the first one is ended.
     let mut holds = Vec::new();
@@ -576,6 +588,10 @@ mod tests {
         assert!(dummy.is_alive());
         // The question is still open: a second polite bite leads to it again.
         assert_eq!(dummy.ask(), news);
+        // Even a forced bite must not end it now: the question may have come late.
+        let prey = Prey(vec![dummy.id]);
+        assert_eq!(force(&prey, Some(&dummy.path())), news[0]);
+        assert!(dummy.is_alive());
     }
 
     #[test]

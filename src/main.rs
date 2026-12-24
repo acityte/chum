@@ -60,7 +60,7 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 use bite::{News, Prey};
 use debris::Debris;
 use demo::{Demo, Mode};
-use front::Place;
+use front::{Beside, Place};
 use hunt::{Cue, Hunt};
 use pace::Pace;
 use pose::Pose;
@@ -185,7 +185,7 @@ struct Game {
     verdict: Option<News>,
     debris: Debris,
     /// A window with a question for the user.
-    question: Option<HWND>,
+    question: Option<(HWND, Id)>,
     /// Fish that have to come up again when the mouth is free, and if they hide.
     sick: Vec<(Id, Prey, bool)>,
     /// How full the belly looks. It runs after the real one.
@@ -203,7 +203,7 @@ struct Game {
     /// The player is in another program and the game waits.
     away: bool,
     /// The program on another screen the player is in.
-    beside: Option<HWND>,
+    beside: Option<Beside>,
     /// When the player came, or came back.
     settled: Instant,
 }
@@ -332,15 +332,20 @@ impl Game {
             return false;
         }
         match front::place(window, front) {
-            // The player closed or minimized the other program, and Windows chose the next
-            // window by itself. Nobody wanted to go there.
-            Place::Below if self.beside.is_some_and(front::is_gone) => {
+            // The player only closed or minimized the other program.
+            Place::Below
+                if self
+                    .beside
+                    .as_ref()
+                    .is_some_and(|beside| beside.gave_way_to(front)) =>
+            {
                 self.beside = None;
                 come_to_front(window);
                 return false;
             }
             Place::Below => return true,
-            Place::Beside => self.beside = Some(front),
+            Place::Beside if self.beside.as_ref().is_some_and(|it| it.is(front)) => {}
+            Place::Beside => self.beside = Beside::new(front),
             Place::Windows => self.beside = None,
         }
         if !self.away {
@@ -490,7 +495,13 @@ impl Game {
             let held = self.tank.held().is_some_and(|fish| fish.id() == id);
             match news {
                 // The player has to answer, whatever the shark is doing.
-                News::Asking(window) => self.question = Some(HWND(window as _)),
+                News::Asking(window) => {
+                    self.question = Some((HWND(window as _), id));
+                    // It is not stubborn, it waits: the next bite must be polite.
+                    if !held {
+                        self.tank.release(id);
+                    }
+                }
                 // It waits until everything is chewed.
                 news if held => self.verdict = Some(news),
                 News::Closed => self.tank.close(id),
@@ -537,9 +548,9 @@ impl Game {
             .eat(&meal.name, meal.memory, mouth, big);
     }
 
-    /// The fish in the mouth gets away, because its program waits for an answer.
-    fn let_go(&mut self) {
-        if let Some(fish) = self.tank.held() {
+    /// This fish gets out of the mouth, because its program waits for an answer.
+    fn let_go(&mut self, id: Id) {
+        if let Some(fish) = self.tank.held().filter(|fish| fish.id() == id) {
             let heft = fish.kind.heft();
             self.verdict = None;
             self.hunt.spit();
@@ -739,8 +750,10 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
                     Some(Choice::Quit) => wish(Wish::Quit),
                     None => {}
                 }
-                // A hidden window must not keep the keyboard.
+                // A hidden window must not keep the keyboard. If the player clicked into
+                // another program, that one already has it.
                 if game.is_none()
+                    && front::window() == Some(window)
                     && let Some(before) = before
                 {
                     come_to_front(before);
@@ -823,12 +836,12 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
         };
         let hint = demo.is_none().then_some(hint);
         let drawn = open.frame(target, seconds, hint);
-        if let Some(question) = open.question.take() {
+        if let Some((question, id)) = open.question.take() {
             // Step aside, so the player can answer it.
             come_to_front(question);
             if front::window() == Some(question) && front::place(window, question) == Place::Beside
             {
-                open.let_go();
+                open.let_go(id);
                 continue;
             }
             if let Some(open) = game.take() {

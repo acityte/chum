@@ -141,6 +141,13 @@ pub fn is_open(window: &Window) -> bool {
     open_window(HWND(window.handle as _)).is_some_and(|now| now.process == window.process)
 }
 
+/// The open windows of these processes.
+pub fn windows_of(processes: &[u32]) -> Vec<Window> {
+    let mut list = windows();
+    list.retain(|window| processes.contains(&window.process));
+    list
+}
+
 /// All windows with a title that these processes show, including dialogs.
 pub fn shown_by(processes: &[u32]) -> Vec<isize> {
     top_windows()
@@ -340,7 +347,7 @@ fn windows() -> Vec<Window> {
     top_windows().into_iter().filter_map(open_window).collect()
 }
 
-fn top_windows() -> Vec<HWND> {
+pub fn top_windows() -> Vec<HWND> {
     unsafe extern "system" fn add(window: HWND, list: LPARAM) -> BOOL {
         // SAFETY: `list` is the vector below, which outlives the call to `EnumWindows`.
         let list = unsafe { &mut *(list.0 as *mut Vec<HWND>) };
@@ -355,7 +362,8 @@ fn top_windows() -> Vec<HWND> {
     list
 }
 
-fn open_window(window: HWND) -> Option<Window> {
+/// What a person would call an open window: no dialog, tool or hidden helper.
+pub fn open_window(window: HWND) -> Option<Window> {
     // SAFETY: these calls only read, and fail for a window that closed in between.
     unsafe {
         if !IsWindowVisible(window).as_bool()
@@ -426,7 +434,7 @@ fn on_another_desktop(window: HWND) -> bool {
 }
 
 /// The process a window belongs to.
-fn owner(window: HWND) -> u32 {
+pub fn owner(window: HWND) -> u32 {
     let mut process = 0;
     // SAFETY: `process` is valid for the call.
     unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
