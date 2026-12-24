@@ -3,6 +3,8 @@
 //! Everything here is created when the game opens and dropped when it hides,
 //! so a hidden Chum holds no graphics memory.
 
+use std::ops::Range;
+
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
@@ -26,7 +28,8 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
+    IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -42,35 +45,42 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::{Interface, Result, w};
 use windows_numerics::Matrix3x2;
 
-use crate::sprite::Sprite;
-use crate::swim::Swim;
-
-/// Where the mouth is in the shark drawing, as a share of its width and height.
-const MOUTH: [f32; 2] = [0.855, 0.67];
-/// How far the tail sways, in pixels of the drawing.
-const SWAY: f32 = 3.0;
+use crate::pose::Pose;
+use crate::sprite::Sheet;
 
 const FORMAT: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT {
     format: DXGI_FORMAT_B8G8R8A8_UNORM,
     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
 };
 
+/// Everything in one frame, from back to front.
+pub struct Scene<'a> {
+    pub fish: Vec<Pose>,
+    /// Text and the place of its middle.
+    pub labels: Vec<(&'a str, [f32; 2])>,
+    pub shark: Pose,
+    /// Text at the top and how solid it is, from 0 to 1.
+    pub hint: Option<(&'a str, f32)>,
+}
+
 pub struct Stage {
     // Fields drop from top to bottom: drawing objects first, the device last.
     context: ID2D1DeviceContext3,
-    shark: ID2D1Bitmap1,
-    /// The columns of the shark, drawn in one call.
+    /// All drawings on one bitmap, and where each one is.
+    drawings: ID2D1Bitmap1,
+    sheet: Sheet,
+    /// The columns of everything that swims.
     strips: ID2D1SpriteBatch,
-    shark_size: [f32; 2],
     brush: ID2D1SolidColorBrush,
-    text: IDWriteTextFormat,
+    big: IDWriteTextFormat,
+    small: IDWriteTextFormat,
     ready: FrameReady,
     chain: IDXGISwapChain2,
     _visual: IDCompositionVisual,
     _target: IDCompositionTarget,
     _composition: IDCompositionDevice,
     device: ID3D11Device,
-    size: [f32; 2],
+    pub size: [f32; 2],
     /// Screen pixels per pixel of the drawing.
     pub scale: f32,
 }
@@ -139,43 +149,28 @@ impl Stage {
             // Sprite batches need this.
             context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
 
-            let drawing = crate::sprite::shark();
-            let shark = load(&context, &drawing)?;
+            let sheet = Sheet::new();
+            let drawings = load(&context, &sheet)?;
             let strips = context.CreateSpriteBatch()?;
-            let blank = vec![D2D_RECT_F::default(); drawing.width as usize];
-            let columns: Vec<D2D_RECT_U> = (0..drawing.width)
-                .map(|left| D2D_RECT_U {
-                    left,
-                    top: 0,
-                    right: left + 1,
-                    bottom: drawing.height,
-                })
-                .collect();
-            strips.AddSprites(
-                drawing.width,
-                blank.as_ptr(),
-                Some(columns.as_ptr()),
-                None,
-                None,
-                size_of::<D2D_RECT_F>() as u32,
-                size_of::<D2D_RECT_U>() as u32,
-                0,
-                0,
-            )?;
             let brush = context.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
             let scale = (height as f32 / 288.0).round().max(2.0);
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let text = write.CreateTextFormat(
-                w!("Consolas"),
-                None,
-                DWRITE_FONT_WEIGHT_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                scale * 4.0,
-                w!("en-us"),
-            )?;
-            text.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            text.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let text = |size: f32| -> Result<IDWriteTextFormat> {
+                let text = write.CreateTextFormat(
+                    w!("Consolas"),
+                    None,
+                    DWRITE_FONT_WEIGHT_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("en-us"),
+                )?;
+                text.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                text.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                text.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                Ok(text)
+            };
+            let [big, small] = [text(scale * 4.0)?, text(scale * 3.0)?];
 
             let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
             let target = composition.CreateTargetForHwnd(window, true)?;
@@ -186,11 +181,12 @@ impl Stage {
 
             Ok(Self {
                 context,
-                shark,
+                drawings,
+                sheet,
                 strips,
-                shark_size: [drawing.width as f32, drawing.height as f32],
                 brush,
-                text,
+                big,
+                small,
                 ready,
                 chain,
                 _visual: visual,
@@ -219,76 +215,105 @@ impl Stage {
 
     /// Draws one frame and hands it to Windows. An error means the graphics card
     /// was reset or unplugged; the stage must be created again.
-    pub fn draw(&self, swim: &Swim, hint: Option<(&str, f32)>) -> Result<()> {
+    pub fn draw(&self, scene: &Scene) -> Result<()> {
         // SAFETY: the context and its bitmaps belong together and are alive.
         unsafe {
             self.context.BeginDraw();
             self.context.Clear(None);
-            self.draw_shark(swim)?;
-            if let Some((hint, opacity)) = hint {
-                self.draw_hint(hint, opacity);
+            let fish = self.lay_out(scene)?;
+            self.draw_strips(0, fish.start);
+            for (label, at) in &scene.labels {
+                self.draw_tag(label, &self.small, *at, 1.0);
+            }
+            // The shark swims in front of everything.
+            self.draw_strips(fish.start, fish.end);
+            if let Some((hint, opacity)) = scene.hint {
+                let at = [self.size[0] / 2.0, self.scale * 12.0];
+                self.draw_tag(hint, &self.big, at, opacity);
             }
             self.context.EndDraw(None, None)?;
             self.chain.Present(1, DXGI_PRESENT(0)).ok()
         }
     }
 
-    unsafe fn draw_shark(&self, swim: &Swim) -> Result<()> {
-        let [width, height] = self.shark_size;
-        // One strip per column. Moving the strips up and down bends the body.
-        let strips: Vec<D2D_RECT_F> = (0..width as u32)
-            .map(|column| {
-                let left = column as f32;
-                let top = swim.sway(left / width) * SWAY;
-                D2D_RECT_F {
-                    left,
+    /// Cuts every drawing into strips, one per column, and gives each strip its place.
+    /// Moving the strips up and down bends the body. Returns the strips of the shark.
+    unsafe fn lay_out(&self, scene: &Scene) -> Result<Range<u32>> {
+        let mut from: Vec<D2D_RECT_U> = Vec::new();
+        let mut to: Vec<D2D_RECT_F> = Vec::new();
+        let mut turned: Vec<Matrix3x2> = Vec::new();
+        let mut shark = 0;
+        for pose in scene.fish.iter().chain([&scene.shark]) {
+            shark = from.len() as u32;
+            let [left, top, width, height] = self.sheet.place(pose.art);
+            let size = [width as f32, height as f32];
+            let matrix = pose.matrix(size, self.scale);
+            for column in 0..width {
+                let x = column as f32;
+                let y = pose.bend(x, size[0]);
+                from.push(D2D_RECT_U {
+                    left: left + column,
                     top,
-                    right: left + 1.0,
+                    right: left + column + 1,
                     bottom: top + height,
-                }
-            })
-            .collect();
+                });
+                to.push(D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + 1.0,
+                    bottom: y + size[1],
+                });
+                turned.push(matrix);
+            }
+        }
+        let count = from.len() as u32;
+        // SAFETY: the three lists are equally long and Windows copies them.
         unsafe {
-            self.strips.SetSprites(
-                0,
-                strips.len() as u32,
-                Some(strips.as_ptr()),
+            self.strips.Clear();
+            self.strips.AddSprites(
+                count,
+                to.as_ptr(),
+                Some(from.as_ptr()),
                 None,
-                None,
-                None,
+                Some(turned.as_ptr()),
                 size_of::<D2D_RECT_F>() as u32,
+                size_of::<D2D_RECT_U>() as u32,
                 0,
-                0,
-                0,
+                size_of::<Matrix3x2>() as u32,
             )?;
-            self.context
-                .SetTransform(&place(self.shark_size, self.scale, swim));
+        }
+        Ok(shark..count)
+    }
+
+    unsafe fn draw_strips(&self, start: u32, end: u32) {
+        if start == end {
+            return;
+        }
+        unsafe {
             self.context.DrawSpriteBatch(
                 &self.strips,
-                0,
-                strips.len() as u32,
-                &self.shark,
+                start,
+                end - start,
+                &self.drawings,
                 D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
                 D2D1_SPRITE_OPTIONS_NONE,
             );
-            self.context.SetTransform(&Matrix3x2::identity());
         }
-        Ok(())
     }
 
-    unsafe fn draw_hint(&self, hint: &str, opacity: f32) {
-        let hint: Vec<u16> = hint.encode_utf16().collect();
-        let unit = self.scale * 4.0;
-        // Consolas letters are 0.55 of the font size wide.
-        let half = hint.len() as f32 * unit * 0.275 + unit;
-        let middle = self.size[0] / 2.0;
-        let area = D2D_RECT_F {
-            left: (middle - half).round(),
-            top: unit * 2.0,
-            right: (middle + half).round(),
-            bottom: unit * 4.0,
-        };
+    /// Text on a dark plate, with its middle at `at`.
+    unsafe fn draw_tag(&self, text: &str, format: &IDWriteTextFormat, at: [f32; 2], opacity: f32) {
+        let text: Vec<u16> = text.encode_utf16().collect();
         unsafe {
+            let size = format.GetFontSize();
+            // Consolas letters are 0.55 of the font size wide.
+            let half = [text.len() as f32 * size * 0.275 + size * 0.6, size * 0.75];
+            let area = D2D_RECT_F {
+                left: (at[0] - half[0]).round(),
+                top: (at[1] - half[1]).round(),
+                right: (at[0] + half[0]).round(),
+                bottom: (at[1] + half[1]).round(),
+            };
             self.brush.SetColor(&D2D1_COLOR_F {
                 r: 0.075,
                 g: 0.1,
@@ -303,8 +328,8 @@ impl Stage {
                 a: opacity,
             });
             self.context.DrawText(
-                &hint,
-                &self.text,
+                &text,
+                format,
                 &area,
                 &self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -312,19 +337,6 @@ impl Stage {
             );
         }
     }
-}
-
-/// Moves the drawing to its place on the screen: it hangs on its mouth, which sits
-/// on `swim.mouth`.
-fn place([width, height]: [f32; 2], scale: f32, swim: &Swim) -> Matrix3x2 {
-    Matrix3x2::translation(-width * MOUTH[0], -height * MOUTH[1])
-        * Matrix3x2 {
-            m11: scale,
-            m22: scale * swim.roll,
-            ..Default::default()
-        }
-        * Matrix3x2::rotation(swim.angle.to_degrees())
-        * Matrix3x2::translation(swim.mouth[0], swim.mouth[1])
 }
 
 /// The graphics card this screen is plugged into. Drawing there avoids a copy
@@ -368,15 +380,15 @@ unsafe fn create_device(adapter: Option<&IDXGIAdapter1>) -> Result<ID3D11Device>
     Ok(device.expect("Windows returned success"))
 }
 
-unsafe fn load(context: &ID2D1DeviceContext, sprite: &Sprite) -> Result<ID2D1Bitmap1> {
+unsafe fn load(context: &ID2D1DeviceContext, sheet: &Sheet) -> Result<ID2D1Bitmap1> {
     unsafe {
         context.CreateBitmap(
             D2D_SIZE_U {
-                width: sprite.width,
-                height: sprite.height,
+                width: sheet.width,
+                height: sheet.height,
             },
-            Some(sprite.pixels.as_ptr().cast()),
-            sprite.width * 4,
+            Some(sheet.pixels.as_ptr().cast()),
+            sheet.width * 4,
             &D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: FORMAT,
                 dpiX: 96.0,
@@ -385,45 +397,5 @@ unsafe fn load(context: &ID2D1DeviceContext, sprite: &Sprite) -> Result<ID2D1Bit
                 ..Default::default()
             },
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const SIZE: [f32; 2] = [65.0, 36.0];
-
-    /// Where a point of the drawing lands on the screen.
-    fn land(swim: &Swim, [x, y]: [f32; 2]) -> [f32; 2] {
-        let m = place(SIZE, 5.0, swim);
-        [x * m.m11 + y * m.m21 + m.m31, x * m.m12 + y * m.m22 + m.m32]
-    }
-
-    #[test]
-    fn body_trails_behind_the_mouth_with_the_fin_up() {
-        let [tail, fin] = [[0.0, 20.0], [30.0, 0.0]];
-        for (target, tail_side) in [([4000.0, 500.0], -1.0), ([-4000.0, 500.0], 1.0)] {
-            let mut swim = Swim::new([500.0, 500.0]);
-            for _ in 0..130 {
-                swim.step(target, 1.0 / 260.0);
-            }
-            let mouth = swim.mouth;
-            let across = land(&swim, tail)[0] - mouth[0];
-            assert!(
-                across * tail_side > 200.0,
-                "tail is {across} from the mouth"
-            );
-            assert!(land(&swim, fin)[1] < mouth[1], "the fin points up");
-        }
-    }
-
-    #[test]
-    fn nose_points_down_when_diving() {
-        let mut swim = Swim::new([500.0, 0.0]);
-        for _ in 0..130 {
-            swim.step([500.0, 4000.0], 1.0 / 260.0);
-        }
-        assert!(land(&swim, [0.0, 20.0])[1] < swim.mouth[1] - 200.0);
     }
 }

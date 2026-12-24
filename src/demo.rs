@@ -2,6 +2,8 @@
 
 use std::time::Instant;
 
+use crate::programs::{Id, Program};
+
 pub struct Demo {
     seconds: f32,
     clock: f32,
@@ -24,6 +26,35 @@ impl Demo {
             },
             _ => Err(USAGE.into()),
         }
+    }
+
+    /// A full tank that is the same on every PC.
+    pub fn programs() -> Vec<Program> {
+        [
+            ("Browser", 3100),
+            ("Game", 1700),
+            ("Chat", 820),
+            ("Video editor", 640),
+            ("Music", 410),
+            ("Code editor", 330),
+            ("Mail", 260),
+            ("Photos", 190),
+            ("Launcher", 170),
+            ("Notes", 120),
+            ("Terminal", 85),
+            ("Calculator", 30),
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|((name, megabytes), number)| Program {
+            id: Id {
+                process: number,
+                started: 0,
+            },
+            name: name.into(),
+            memory: megabytes << 20,
+        })
+        .collect()
     }
 
     /// Where the pretend mouse is for this frame. `None` when the time is up.

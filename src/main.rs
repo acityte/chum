@@ -1,4 +1,4 @@
-//! Chum: a shark over your desktop.
+//! Chum: a shark over your desktop, and your open programs as fish.
 //!
 //! `chum` opens the game. `chum --demo 10` swims a fixed path for 10 seconds
 //! without taking the mouse or keyboard, then prints how smooth it was.
@@ -7,9 +7,12 @@
 
 mod demo;
 mod pace;
+mod pose;
+mod programs;
 mod sprite;
 mod stage;
 mod swim;
+mod tank;
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -43,8 +46,11 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use demo::Demo;
 use pace::Pace;
-use stage::Stage;
+use pose::Pose;
+use programs::Scanner;
+use stage::{Scene, Stage};
 use swim::Swim;
+use tank::Tank;
 
 const CLASS: PCWSTR = w!("ChumGame");
 /// Sent by a second start of Chum: open the game that already runs.
@@ -84,6 +90,9 @@ fn wish(wish: Wish) {
 struct Game {
     stage: Stage,
     swim: Swim,
+    tank: Tank,
+    /// Looks for open programs. The demo has a fixed set instead.
+    scanner: Option<Scanner>,
     /// Top left corner of the screen it plays on.
     origin: [i32; 2],
     /// Length of one screen refresh.
@@ -96,7 +105,7 @@ struct Game {
 
 impl Game {
     /// Opens over the screen with the mouse on it.
-    fn open(window: HWND, take_focus: bool) -> Result<Self> {
+    fn open(window: HWND, demo: bool) -> Result<Self> {
         let opened = Instant::now();
         let mouse = mouse();
         // SAFETY: plain Win32 calls with valid arguments.
@@ -131,11 +140,26 @@ impl Game {
         // Every frame needs a wait before it, or one more than planned sits in the queue
         // and the shark lags behind the mouse.
         stage.wait();
-        stage.draw(&swim, None)?;
+        stage.draw(&Scene {
+            fish: Vec::new(),
+            labels: Vec::new(),
+            shark: Pose::shark(&swim),
+            hint: None,
+        })?;
+        let seed = std::time::UNIX_EPOCH
+            .elapsed()
+            .map_or(1, |time| time.as_nanos() as u64);
+        let mut tank = Tank::new(sprite::species(), stage.size, stage.scale, seed);
+        let scanner = if demo {
+            tank.update(&Demo::programs());
+            None
+        } else {
+            Some(Scanner::start())
+        };
         // SAFETY: the window belongs to this thread.
         unsafe {
             let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
-            if take_focus {
+            if !demo {
                 come_to_front(window);
                 // Windows can refuse to give us the keyboard. These keys work anyway.
                 for (id, key) in [(HOTKEY_HIDE, VK_ESCAPE), (HOTKEY_QUIT, VK_Q)] {
@@ -146,6 +170,8 @@ impl Game {
         Ok(Self {
             stage,
             swim,
+            tank,
+            scanner,
             origin: [left, top],
             refresh,
             opened,
@@ -178,12 +204,25 @@ impl Game {
 
     fn frame(&mut self, target: [f32; 2], seconds: f32, hint: Option<&str>) -> Result<()> {
         self.swim.step(target, seconds);
+        if let Some(programs) = self.scanner.as_ref().and_then(Scanner::take) {
+            self.tank.update(&programs);
+        }
+        self.tank.step(seconds);
 
         let left = HINT_TIME - self.opened.elapsed().as_secs_f32();
         let hint = hint
             .filter(|_| left > 0.0)
             .map(|hint| (hint, (left / HINT_FADE).min(1.0)));
-        self.stage.draw(&self.swim, hint)
+        let fish = &self.tank.fish;
+        self.stage.draw(&Scene {
+            fish: fish.iter().map(Pose::fish).collect(),
+            labels: fish
+                .iter()
+                .map(|fish| (fish.label.as_str(), self.tank.label_place(fish)))
+                .collect(),
+            shark: Pose::shark(&self.swim),
+            hint,
+        })
     }
 }
 
@@ -240,7 +279,7 @@ fn run(mut demo: Option<Demo>) -> Result<()> {
         "Esc hide  |  start Chum again to show  |  Q quit"
     };
 
-    let mut game = Some(Game::open(window, demo.is_none())?);
+    let mut game = Some(Game::open(window, demo.is_some())?);
     WISH.set(None);
     // Hide or quit, asked for with a key that is still down.
     let mut on_release = None;
@@ -348,7 +387,7 @@ fn come_to_front(window: HWND) {
 
 /// Opens the game again. If that fails it stays hidden; the hotkey tries again.
 fn reopen(window: HWND) -> Option<Game> {
-    let game = Game::open(window, true).ok();
+    let game = Game::open(window, false).ok();
     if game.is_none() {
         // SAFETY: the window belongs to this thread.
         unsafe {

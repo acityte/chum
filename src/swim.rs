@@ -72,16 +72,10 @@ impl Swim {
         self.roll += (self.side - self.roll) * ease(ROLL, seconds);
         self.beat = (self.beat + (4.0 + 16.0 * effort) * seconds) % TAU;
     }
-
-    /// How far a part of the body sways, from -1 to 1. `along` is 0 at the tail and 1 at the nose.
-    pub fn sway(&self, along: f32) -> f32 {
-        let loose = (1.0 - along).powi(2);
-        loose * (self.beat + along * 3.5).sin() * (0.35 + 0.65 * self.effort())
-    }
 }
 
 /// The share of a gap to close in this much time.
-fn ease(rate: f32, seconds: f32) -> f32 {
+pub fn ease(rate: f32, seconds: f32) -> f32 {
     1.0 - (-rate * seconds).exp()
 }
 
@@ -126,18 +120,6 @@ mod tests {
         let right = swim_to([1900.0, 120.0], 4.0, 260.0);
         assert!((right.roll - 1.0).abs() < 0.01, "faces right");
         assert!(right.angle.cos() > 0.99, "level");
-    }
-
-    #[test]
-    fn nose_is_still_and_tail_sways() {
-        let mut swim = Swim::new([0.0, 0.0]);
-        let mut widest = 0.0f32;
-        for _ in 0..500 {
-            swim.step([5000.0, 0.0], 1.0 / 260.0);
-            assert!(swim.sway(1.0).abs() < 0.001);
-            widest = widest.max(swim.sway(0.0).abs());
-        }
-        assert!(widest > 0.5 && widest <= 1.0);
     }
 
     #[test]
