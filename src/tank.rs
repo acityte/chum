@@ -82,7 +82,8 @@ impl Tank {
         let kind = kind(program.memory, None);
         let side = if self.random.share() < 0.5 { 1.0 } else { -1.0 };
         // Outside the picture, and not all in one line.
-        let outside = self.half(kind)[0] + self.random.share() * self.size[0] * 0.15;
+        let outside = self.half(kind)[0].max(self.label_half(&label))
+            + self.random.share() * self.size[0] * 0.15;
         let x = if side > 0.0 {
             -outside
         } else {
@@ -111,7 +112,7 @@ impl Tank {
         let pushes = self.pushes();
         for (index, push) in pushes.into_iter().enumerate() {
             let kind = self.fish[index].kind;
-            let half = self.half(kind)[0];
+            let half = self.reach(&self.fish[index]);
             let speed = self.speed(kind);
             let beats = self.species[kind as usize].beats;
             let [top, bottom] = self.lanes(kind);
@@ -156,16 +157,12 @@ impl Tank {
             fish.beat = (fish.beat + beats * hurry.min(3.0) * seconds) % TAU;
         }
 
-        let Self {
-            fish,
-            species,
-            scale,
-            ..
-        } = self;
+        let mut fish = std::mem::take(&mut self.fish);
         fish.retain(|fish| {
-            let half = species[fish.kind as usize].size[0] * *scale / 2.0;
+            let half = self.reach(fish);
             !fish.leaving || (-half..=width + half).contains(&fish.at[0])
         });
+        self.fish = fish;
     }
 
     /// Up and down speeds that keep fish and their labels from covering each other.
@@ -174,9 +171,7 @@ impl Tank {
         for (a, one) in self.fish.iter().enumerate() {
             for (b, other) in self.fish.iter().enumerate().skip(a + 1) {
                 let [one_half, other_half] = [self.half(one.kind), self.half(other.kind)];
-                let widths = one_half[0].max(self.label_half(one))
-                    + other_half[0].max(self.label_half(other));
-                let across = widths - (one.at[0] - other.at[0]).abs();
+                let across = self.reach(one) + self.reach(other) - (one.at[0] - other.at[0]).abs();
                 let gap = one.at[1] - other.at[1];
                 let down = one_half[1] + other_half[1] + LABEL * self.scale - gap.abs();
                 if across > 0.0 && down > 0.0 {
@@ -190,8 +185,13 @@ impl Tank {
     }
 
     /// About half the width of a label. The letters are 3 pixels of the drawing high.
-    fn label_half(&self, fish: &Fish) -> f32 {
-        (fish.label.chars().count() as f32 * 0.83 + 2.0) * self.scale
+    fn label_half(&self, label: &str) -> f32 {
+        (label.chars().count() as f32 * 0.83 + 2.0) * self.scale
+    }
+
+    /// How far a fish and its label reach to each side.
+    fn reach(&self, fish: &Fish) -> f32 {
+        self.half(fish.kind)[0].max(self.label_half(&fish.label))
     }
 
     /// The highest and lowest place for the middle of a fish.
@@ -387,6 +387,31 @@ mod tests {
         swim(&mut tank, 5.0);
         let apart = (tank.fish[0].at[1] - tank.fish[1].at[1]).abs();
         assert!(apart > 25.0, "{apart}");
+    }
+
+    #[test]
+    fn a_long_label_comes_and_goes_out_of_sight() {
+        let mut tank = tank();
+        tank.update(&[program(1, "Windows Terminal Host", 30)]);
+        let reach = tank.reach(&tank.fish[0]);
+        assert!(reach > 100.0);
+        assert!(tank.fish[0].at[0] <= -reach || tank.fish[0].at[0] >= SIZE[0] + reach);
+        swim(&mut tank, 40.0);
+        for _ in 0..6000 {
+            tank.step(1.0 / 60.0);
+            let x = tank.fish[0].at[0];
+            assert!(x > reach * 0.4 && x < SIZE[0] - reach * 0.4, "{x}");
+        }
+        tank.update(&[]);
+        let mut last = 0.0;
+        while let Some(fish) = tank.fish.first() {
+            last = fish.at[0];
+            tank.step(1.0 / 60.0);
+        }
+        assert!(
+            last < -reach * 0.9 || last > SIZE[0] + reach * 0.9,
+            "{last}"
+        );
     }
 
     #[test]

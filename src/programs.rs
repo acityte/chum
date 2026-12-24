@@ -2,7 +2,7 @@
 //!
 //! This only looks. It opens other programs with the right to read basic facts and nothing else.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
@@ -10,6 +10,13 @@ use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+};
+use windows::Win32::Storage::Packaging::Appx::{
+    APPLICATION_USER_MODEL_ID_MAX_LENGTH, GetApplicationUserModelId,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -21,17 +28,21 @@ use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Shell::{
+    IShellItem, IVirtualDesktopManager, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY,
+    VirtualDesktopManager,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow,
     GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, HSTRING, PWSTR, w};
+use windows::core::{BOOL, GUID, HSTRING, PWSTR, w};
 
 /// How often to look again while the game is open.
 const EVERY: Duration = Duration::from_secs(2);
 
 /// Programs that run other people's programs. Their own name says nothing,
-/// so the title of the window is used.
+/// so the title of the window is used. A version at the end does not matter.
 const HOSTS: [&str; 5] = ["java", "javaw", "python", "pythonw", "electron"];
 
 /// A program with at least one window, with all of its processes together.
@@ -80,7 +91,9 @@ impl Scanner {
 struct Process {
     id: Id,
     parent: u32,
-    /// Full path in lower case, or only the file name if Windows keeps the path secret.
+    /// Full path, or only the file name if Windows keeps the path secret.
+    file: String,
+    /// The same in lower case, to compare.
     path: String,
     memory: u64,
 }
@@ -92,21 +105,27 @@ struct Window {
     store: bool,
 }
 
-fn scan(names: &mut HashMap<String, Option<String>>) -> Vec<Program> {
+fn scan(names: &mut HashMap<Id, Option<String>>) -> Vec<Program> {
+    let _com = Com::new();
     let windows = windows();
     let processes = processes();
     group(&processes, &windows, std::process::id())
         .into_iter()
         .map(|group| {
-            let path = &group.root.path;
-            let name = if group.window.store || HOSTS.contains(&stem(path)) {
-                group.window.title.clone()
+            let root = group.root;
+            let title = &group.window.title;
+            let name = if is_host(&root.path) {
+                title.clone()
             } else {
-                names
-                    .entry(path.clone())
-                    .or_insert_with(|| described_name(path))
+                let known = names.entry(root.id).or_insert_with(|| {
+                    // The frame of a Store app has the only other good name.
+                    app_name(root.id.process)
+                        .or_else(|| group.window.store.then(|| title.clone()))
+                        .or_else(|| described_name(&root.file))
+                });
+                known
                     .clone()
-                    .unwrap_or_else(|| capitalized(stem(path)))
+                    .unwrap_or_else(|| capitalized(stem(&root.file)))
             };
             Program {
                 id: group.root.id,
@@ -126,13 +145,20 @@ struct Group<'a> {
 /// Puts the processes of each program with a window together, in a stable order.
 fn group<'a>(processes: &'a [Process], windows: &'a [Window], own: u32) -> Vec<Group<'a>> {
     let by_number: HashMap<u32, &Process> = processes.iter().map(|p| (p.id.process, p)).collect();
+    // The programs that show a window themselves.
+    let shown: HashSet<&str> = windows
+        .iter()
+        .filter_map(|window| by_number.get(&window.process))
+        .map(|process| process.path.as_str())
+        .collect();
+    let root = |process| root(process, &by_number, &shown);
 
     let mut groups: Vec<Group> = Vec::new();
     for window in windows {
         let Some(process) = by_number.get(&window.process) else {
             continue;
         };
-        let root = root(process, &by_number);
+        let root = root(process);
         if window.process == own
             || stem(&root.path) == "explorer"
             || groups.iter().any(|group| group.root.id == root.id)
@@ -146,7 +172,7 @@ fn group<'a>(processes: &'a [Process], windows: &'a [Window], own: u32) -> Vec<G
         });
     }
     for process in processes {
-        let root = root(process, &by_number);
+        let root = root(process);
         if let Some(group) = groups.iter_mut().find(|group| group.root.id == root.id) {
             group.memory += process.memory;
         }
@@ -156,7 +182,11 @@ fn group<'a>(processes: &'a [Process], windows: &'a [Window], own: u32) -> Vec<G
 }
 
 /// The first process of the program that `process` is part of.
-fn root<'a>(mut process: &'a Process, by_number: &HashMap<u32, &'a Process>) -> &'a Process {
+fn root<'a>(
+    mut process: &'a Process,
+    by_number: &HashMap<u32, &'a Process>,
+    shown: &HashSet<&str>,
+) -> &'a Process {
     // Processes that start in the same moment could name each other as parent.
     for _ in 0..64 {
         let Some(parent) = by_number.get(&process.parent) else {
@@ -165,7 +195,7 @@ fn root<'a>(mut process: &'a Process, by_number: &HashMap<u32, &'a Process>) -> 
         // A parent that started later is another process that got the same number.
         if parent.id.process == process.id.process
             || parent.id.started > process.id.started
-            || !is_part_of(&process.path, &parent.path)
+            || !is_part_of(&process.path, &parent.path, shown)
         {
             break;
         }
@@ -175,7 +205,8 @@ fn root<'a>(mut process: &'a Process, by_number: &HashMap<u32, &'a Process>) -> 
 }
 
 /// Is a process with path `child` part of the program at `parent`, which started it?
-fn is_part_of(child: &str, parent: &str) -> bool {
+/// `shown` has the paths of all processes with a window.
+fn is_part_of(child: &str, parent: &str, shown: &HashSet<&str>) -> bool {
     if child == parent {
         return true;
     }
@@ -187,19 +218,37 @@ fn is_part_of(child: &str, parent: &str) -> bool {
     if stem(child) == "msedgewebview2" {
         return true;
     }
+    // Outlook opens Word from the same folder. Two programs with windows are two programs.
+    if shown.contains(child) && shown.contains(parent) {
+        return false;
+    }
     // Helpers live in the folder of their program or below it. Steam keeps games there too.
     match parent.rsplit_once('\\') {
-        Some((folder, _)) => child
+        // Everything on a drive is below its root, so that says nothing.
+        Some((folder, _)) if folder.contains('\\') => child
             .strip_prefix(folder)
             .is_some_and(|rest| rest.starts_with('\\') && !rest.contains(r"\steamapps\")),
-        None => false,
+        _ => false,
     }
+}
+
+fn is_host(path: &str) -> bool {
+    let name = stem(path).trim_end_matches(|letter: char| letter.is_ascii_digit() || letter == '.');
+    HOSTS.contains(&name)
 }
 
 /// `c:\apps\zed.exe` becomes `zed`.
 fn stem(path: &str) -> &str {
     let file = path.rsplit('\\').next().unwrap_or(path);
-    file.strip_suffix(".exe").unwrap_or(file)
+    without_exe(file)
+}
+
+fn without_exe(name: &str) -> &str {
+    name.len()
+        .checked_sub(4)
+        .and_then(|end| name.split_at_checked(end))
+        .filter(|(_, end)| end.eq_ignore_ascii_case(".exe"))
+        .map_or(name, |(name, _)| name)
 }
 
 fn capitalized(name: &str) -> String {
@@ -254,7 +303,7 @@ fn open_window(window: HWND) -> Option<Window> {
                 (&raw mut cloaked).cast(),
                 size_of::<u32>() as u32,
             );
-            if cloaked != 0 {
+            if cloaked != 0 && !on_another_desktop(window) {
                 return None;
             }
         }
@@ -265,6 +314,24 @@ fn open_window(window: HWND) -> Option<Window> {
             title,
             store,
         })
+    }
+}
+
+/// Is the window on a virtual desktop that is not in front now? Windows hides those the
+/// same way as closed Store apps, but a closed one has no desktop.
+fn on_another_desktop(window: HWND) -> bool {
+    // SAFETY: plain COM calls with a window that may be gone; then they fail.
+    unsafe {
+        CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER).is_ok_and(
+            |desktops: IVirtualDesktopManager| {
+                desktops
+                    .GetWindowDesktopId(window)
+                    .is_ok_and(|desktop| desktop != GUID::zeroed())
+                    && desktops
+                        .IsWindowOnCurrentVirtualDesktop(window)
+                        .is_ok_and(|here| !here.as_bool())
+            },
+        )
     }
 }
 
@@ -297,6 +364,26 @@ fn inside(window: HWND, frame: u32) -> Option<u32> {
         let _ = EnumChildWindows(Some(window), Some(check), LPARAM(&raw mut search as isize));
     }
     search.found
+}
+
+/// COM for the time of one scan. In between, this thread sleeps and could not answer
+/// the messages that Windows sends to threads with COM.
+struct Com(bool);
+
+impl Com {
+    fn new() -> Self {
+        // SAFETY: `drop` undoes this on the same thread if it worked.
+        Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: matches the successful call in `new`.
+            unsafe { CoUninitialize() };
+        }
+    }
 }
 
 /// Closes a handle when it goes out of scope.
@@ -344,6 +431,7 @@ fn process(number: u32, parent: u32, file: &str) -> Process {
             started: 0,
         },
         parent,
+        file: file.to_owned(),
         path: file.to_lowercase(),
         memory: 0,
     };
@@ -363,7 +451,8 @@ fn process(number: u32, parent: u32, file: &str) -> Process {
         )
         .is_ok()
         {
-            process.path = String::from_utf16_lossy(&path[..length as usize]).to_lowercase();
+            process.file = String::from_utf16_lossy(&path[..length as usize]);
+            process.path = process.file.to_lowercase();
         }
         let [mut started, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
         if GetProcessTimes(handle.0, &mut started, &mut ended, &mut kernel, &mut user).is_ok() {
@@ -392,7 +481,30 @@ unsafe fn memory(process: HANDLE) -> u64 {
     }
 }
 
-/// The name a program gives itself, the same one Task Manager shows.
+/// The name in the start menu, for apps that come as a package, like Notepad.
+fn app_name(process: u32) -> Option<String> {
+    // SAFETY: the handle may only read basic facts, the buffer is as long as stated,
+    // and the name is freed after it is copied.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process)
+            .map(Owned)
+            .ok()?;
+        let mut app = [0; APPLICATION_USER_MODEL_ID_MAX_LENGTH as usize];
+        let mut length = app.len() as u32;
+        GetApplicationUserModelId(handle.0, &mut length, Some(PWSTR(app.as_mut_ptr())))
+            .ok()
+            .ok()?;
+        let app = String::from_utf16_lossy(&app[..(length as usize).saturating_sub(1)]);
+        let place = HSTRING::from(format!(r"shell:AppsFolder\{app}"));
+        let item: IShellItem = SHCreateItemFromParsingName(&place, None).ok()?;
+        let text = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+        let name = text.to_string();
+        CoTaskMemFree(Some(text.0.cast()));
+        name.ok().filter(|name| !name.is_empty())
+    }
+}
+
+/// The name a program gives itself in its file, the one Task Manager shows for most.
 fn described_name(path: &str) -> Option<String> {
     let path = HSTRING::from(path);
     // SAFETY: `VerQueryValueW` returns pointers into `data`, which lives until the end,
@@ -424,7 +536,8 @@ fn described_name(path: &str) -> Option<String> {
             .map(|index| value.cast::<u16>().add(index).read_unaligned())
             .take_while(|&letter| letter != 0)
             .collect();
-        let name = String::from_utf16_lossy(&letters).trim().to_owned();
+        let name = String::from_utf16_lossy(&letters);
+        let name = without_exe(name.trim()).to_owned();
         (!name.is_empty()).then_some(name)
     }
 }
@@ -440,6 +553,7 @@ mod tests {
                 started,
             },
             parent,
+            file: path.into(),
             path: path.into(),
             memory,
         }
@@ -500,6 +614,26 @@ mod tests {
     }
 
     #[test]
+    fn two_programs_with_windows_in_one_folder_stay_apart() {
+        let processes = [
+            process(1, 0, 1, r"c:\office\outlook.exe", 10),
+            process(2, 1, 2, r"c:\office\winword.exe", 20),
+            process(3, 1, 3, r"c:\office\helper.exe", 1),
+        ];
+        let found = grouped(&processes, &[window(1), window(2)]);
+        assert_eq!(found, [(1, 11), (2, 20)]);
+    }
+
+    #[test]
+    fn a_program_in_the_root_of_a_drive_does_not_own_the_drive() {
+        let processes = [
+            process(1, 0, 1, r"d:\launcher.exe", 10),
+            process(2, 1, 2, r"d:\games\game.exe", 20),
+        ];
+        assert_eq!(grouped(&processes, &[window(1)]), [(1, 10)]);
+    }
+
+    #[test]
     fn a_terminal_does_not_own_what_runs_in_it() {
         let processes = [
             process(1, 0, 1, r"c:\apps\terminal\terminal.exe", 10),
@@ -538,7 +672,11 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!(capitalized(stem(r"c:\apps\zed.exe")), "Zed");
+        assert_eq!(capitalized(stem(r"C:\Apps\MyApp.EXE")), "MyApp");
         assert_eq!(capitalized(stem("")), "");
+        assert_eq!(without_exe("日本"), "日本");
+        assert!(is_host(r"c:\python\pythonw3.11.exe") && is_host("java.exe"));
+        assert!(!is_host(r"c:\apps\zed.exe"));
         assert!(described_name(r"C:\Windows\System32\kernel32.dll").is_some());
         assert_eq!(described_name(r"C:\nothing\here.exe"), None);
     }
