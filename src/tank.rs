@@ -1,11 +1,11 @@
 //! The fish: one per open program. Pure math: no window, no clock, so tests can run it.
 
 use std::cmp::Reverse;
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
 use crate::bite::Prey;
 use crate::programs::{Id, Program};
-use crate::sprite::{Kind, Species};
+use crate::sprite::{self, Kind, Shape, Species};
 use crate::swim::ease;
 
 const MB: u64 = 1024 * 1024;
@@ -19,23 +19,28 @@ const LABEL: f32 = 8.0;
 
 /// How long a warning lasts. A bite in this time forces the program to close.
 const WARNED: f32 = 12.0;
-/// A fish that slipped away can't be caught again this soon, so that a double click
+/// A fish that was spat out can't be caught again this soon, so that a double click
 /// never forces anything and there is time to read.
 const SLIPPERY: f32 = 1.5;
 /// How long the reason why a fish is not edible stays.
 const REFUSED: f32 = 4.0;
-/// If nothing comes of a bite for this long, let go.
-const TIRED: f32 = 8.0;
-const GULP: f32 = 0.18;
+/// How long a fish that was spat out tumbles.
+const TUMBLE: f32 = 0.7;
+/// How long an eaten fish can come back, because its program only went to the tray.
+const REMEMBER: f32 = 20.0;
+/// A list of programs can be this old. Until then an eaten fish is not new.
+const STALE: f32 = 6.0;
 
 /// What the shark has to do with a fish.
 enum Mood {
     Calm,
-    /// In the mouth, while its program decides. For this long now.
-    Held(f32),
-    /// Its program is closed. For this long now.
-    Eaten(f32),
-    /// It got away, and the next bite forces its program to close.
+    /// In the mouth. Bites done, bites needed, and the end where it began.
+    Held {
+        bites: u8,
+        needed: u8,
+        nose: bool,
+    },
+    /// It was spat out, and the next bite forces its program to close.
     Loose {
         prey: Prey,
         age: f32,
@@ -60,8 +65,10 @@ pub struct Fish {
     /// Shown in place of the label.
     note: Option<String>,
     mood: Mood,
-    /// Time left to swim fast.
-    fright: f32,
+    /// Time left to tumble through the water.
+    tumble: f32,
+    /// Turned this far by tumbling, in radians.
+    pub spin: f32,
     pub kind: Kind,
     pub coat: usize,
     /// The middle of the body, in pixels.
@@ -83,6 +90,10 @@ pub struct Fish {
 }
 
 impl Fish {
+    pub fn id(&self) -> Id {
+        self.id
+    }
+
     pub fn text(&self) -> &str {
         self.note.as_ref().unwrap_or(&self.label)
     }
@@ -93,15 +104,25 @@ impl Fish {
 
     /// It has no label while the shark has it.
     pub fn is_free(&self) -> bool {
-        !matches!(self.mood, Mood::Held(_) | Mood::Eaten(_))
+        !matches!(self.mood, Mood::Held { .. })
     }
 
-    /// Size, where 1 is normal. It gets smaller on its way down.
-    pub fn zoom(&self) -> f32 {
+    /// Nothing is left to see once it is swallowed.
+    pub fn is_visible(&self) -> bool {
+        !matches!(self.mood, Mood::Held { bites, needed, .. } if bites >= needed)
+    }
+
+    pub fn shape(&self) -> Shape {
         match self.mood {
-            Mood::Eaten(time) => (1.0 - time / GULP).max(0.0),
-            _ => 1.0,
+            Mood::Held { bites, nose, .. } => Shape::Eaten { bites, nose },
+            Mood::Loose { .. } => Shape::Marked,
+            _ => Shape::Whole,
         }
+    }
+
+    /// The colors of its crumbs.
+    pub fn crumbs(&self) -> [[f32; 3]; 4] {
+        sprite::crumbs(self.kind, self.coat)
     }
 
     fn calm_down(&mut self) {
@@ -115,8 +136,8 @@ pub struct Tank {
     pub fish: Vec<Fish>,
     /// The newest warning, in full.
     warning: Option<(Id, String)>,
-    /// Closed a moment ago. A list made just before that may still have them.
-    eaten: Vec<(Id, f32)>,
+    /// Eaten a moment ago, and for how long now.
+    eaten: Vec<(Fish, f32)>,
     species: Vec<Species>,
     size: [f32; 2],
     scale: f32,
@@ -133,7 +154,7 @@ impl Tank {
             species,
             size,
             scale,
-            random: Random(seed | 1),
+            random: Random::new(seed),
         }
     }
 
@@ -145,7 +166,8 @@ impl Tank {
                 && !programs.iter().any(|program| program.id == fish.id);
         }
         for program in programs {
-            if self.eaten.iter().any(|(id, _)| *id == program.id) {
+            let is_it = |(fish, age): &(Fish, f32)| fish.id == program.id && *age < STALE;
+            if self.eaten.iter().any(is_it) {
                 continue;
             }
             let label = label(program);
@@ -178,7 +200,8 @@ impl Tank {
             label,
             note: None,
             mood: Mood::Calm,
-            fright: 0.0,
+            tumble: 0.0,
+            spin: 0.0,
             kind,
             coat: coat(&program.name, self.species[kind as usize].coats),
             at: [x, y],
@@ -193,73 +216,129 @@ impl Tank {
         });
     }
 
-    /// Closes the mouth at this place. Small fish first: they are in front.
-    pub fn catch(&mut self, mouth: [f32; 2]) -> Option<Catch> {
-        if self
-            .fish
-            .iter()
-            .any(|fish| matches!(fish.mood, Mood::Held(_)))
-        {
-            return None;
-        }
+    /// The fish that a bite here would get. Small ones first: they are in front.
+    fn at(&self, place: [f32; 2]) -> Option<usize> {
         let slack = 3.0 * self.scale;
-        let hit = self.fish.iter().rposition(|fish| {
+        self.fish.iter().rposition(|fish| {
             let half = self.half(fish.kind);
-            let near = |axis: usize| (fish.at[axis] - mouth[axis]).abs() <= half[axis] + slack;
+            let near = |axis: usize| (fish.at[axis] - place[axis]).abs() <= half[axis] + slack;
             let ready = match fish.mood {
                 Mood::Loose { age, .. } => age >= SLIPPERY,
-                Mood::Held(_) | Mood::Eaten(_) => false,
-                _ => true,
+                _ => fish.is_free() && fish.tumble <= 0.0,
             };
             ready && !fish.leaving && near(0) && near(1)
-        })?;
-        let fish = &mut self.fish[hit];
-        let before = std::mem::replace(&mut fish.mood, Mood::Held(0.0));
-        fish.note = None;
-        fish.fright = 0.0;
-        self.drop_warning(self.fish[hit].id);
-        let id = self.fish[hit].id;
-        Some(match before {
-            Mood::Loose { prey, .. } => Catch::Force(id, prey),
-            _ => Catch::Ask(id),
         })
     }
 
-    /// The program of this fish closed.
-    pub fn eat(&mut self, id: Id) {
-        self.eaten.push((id, 6.0));
+    /// Where the fish at this place is, to lunge at it.
+    pub fn aim(&self, place: [f32; 2]) -> Option<[f32; 2]> {
+        self.at(place).map(|index| self.fish[index].at)
+    }
+
+    /// The fish in the mouth.
+    pub fn held(&self) -> Option<&Fish> {
+        self.fish.iter().find(|fish| !fish.is_free())
+    }
+
+    /// Closes the mouth at this place, coming from this direction. Also says how many
+    /// bites the fish takes.
+    pub fn catch(&mut self, mouth: [f32; 2], angle: f32) -> Option<(Catch, u8)> {
+        if self.held().is_some() {
+            return None;
+        }
+        let hit = self.at(mouth)?;
+        let needed = self.species[self.fish[hit].kind as usize].bites;
+        let fish = &mut self.fish[hit];
+        fish.turn = fish.side;
+        fish.note = None;
+        let mood = Mood::Held {
+            bites: 1,
+            needed,
+            // The end that is closer to the shark goes first.
+            nose: (angle.cos() > 0.0) != (fish.turn > 0.0),
+        };
+        let before = std::mem::replace(&mut fish.mood, mood);
+        let id = fish.id;
+        self.drop_warning(id);
+        let catch = match before {
+            Mood::Loose { prey, .. } => Catch::Force(id, prey),
+            _ => Catch::Ask(id),
+        };
+        Some((catch, needed))
+    }
+
+    /// The teeth go through the fish in the mouth again.
+    pub fn chomp(&mut self) {
+        for fish in &mut self.fish {
+            if let Mood::Held { bites, .. } = &mut fish.mood {
+                *bites += 1;
+            }
+        }
+    }
+
+    /// The program of the fish in the mouth closed: it is gone.
+    pub fn swallow(&mut self) {
+        if let Some(index) = self.fish.iter().position(|fish| !fish.is_free()) {
+            let mut fish = self.fish.remove(index);
+            fish.calm_down();
+            self.eaten.push((fish, 0.0));
+        }
+    }
+
+    /// A program closed late, after its fish was spat out.
+    pub fn leave(&mut self, id: Id) {
         self.drop_warning(id);
         if let Some(fish) = self.fish.iter_mut().find(|fish| fish.id == id) {
-            if matches!(fish.mood, Mood::Held(_)) {
-                fish.mood = Mood::Eaten(0.0);
-            } else {
-                // It closed late, after it got away.
-                fish.calm_down();
-                fish.leaving = true;
-            }
+            fish.calm_down();
+            fish.leaving = true;
+        }
+    }
+
+    /// Out of the mouth, in this direction.
+    pub fn spit(&mut self, mouth: [f32; 2], angle: f32) {
+        let scale = self.scale;
+        for fish in self.fish.iter_mut().filter(|fish| !fish.is_free()) {
+            fish.mood = Mood::Calm;
+            fish.at = mouth;
+            fish.velocity = [angle.cos() * scale * 95.0, angle.sin() * scale * 95.0];
+            fish.side = angle.cos().signum();
+            fish.tumble = TUMBLE;
+            fish.tilt = 0.0;
+            fish.bored = 6.0;
         }
     }
 
     /// Its program can't be bitten. Shows why.
     pub fn refuse(&mut self, id: Id, reason: &str) {
-        self.drop_warning(id);
         if let Some(fish) = self.fish.iter_mut().find(|fish| fish.id == id) {
             fish.mood = Mood::Refused(0.0);
             fish.note = Some(format!("{} {reason}", fish.name));
-            fish.fright = 1.0;
         }
     }
 
     /// Its program did not close. From now on a bite ends it.
-    pub fn escape(&mut self, id: Id, prey: Prey, hidden: bool) {
+    pub fn warn(&mut self, id: Id, prey: Prey, hidden: bool) {
+        // One that was eaten swims in again.
+        if hidden && let Some(index) = self.eaten.iter().position(|(fish, _)| fish.id == id) {
+            let mut fish = self.eaten.remove(index).0;
+            if self.fish.iter().all(|fish| fish.id != id) {
+                fish.side = if self.random.share() < 0.5 { 1.0 } else { -1.0 };
+                fish.turn = fish.side;
+                let reach = self.half(fish.kind)[0];
+                fish.at[0] = if fish.side > 0.0 {
+                    -reach
+                } else {
+                    self.size[0] + reach
+                };
+                fish.velocity = [fish.side * self.scale * 60.0, 0.0];
+                self.fish.push(fish);
+            }
+        }
         let Some(fish) = self.fish.iter_mut().find(|fish| fish.id == id) else {
             return;
         };
-        if !matches!(fish.mood, Mood::Held(_)) {
-            return;
-        }
         let what = if hidden {
-            "still runs in the background"
+            "closed its window but still runs in the background"
         } else {
             "is still open and may be asking to save (Esc to look)"
         };
@@ -269,7 +348,7 @@ impl Tank {
         );
         fish.note = Some(format!("{}  bite again to force", fish.name));
         fish.mood = Mood::Loose { prey, age: 0.0 };
-        fish.fright = 1.0;
+        fish.leaving = false;
         self.warning = Some((id, warning));
     }
 
@@ -291,16 +370,14 @@ impl Tank {
 
     /// Lets the moods pass.
     fn feel(&mut self, seconds: f32) {
-        self.eaten.retain_mut(|(_, left)| {
-            *left -= seconds;
-            *left > 0.0
+        self.eaten.retain_mut(|(_, age)| {
+            *age += seconds;
+            *age < REMEMBER
         });
         let mut calm = Vec::new();
         for fish in &mut self.fish {
-            fish.fright = (fish.fright - seconds).max(0.0);
             let (time, most) = match &mut fish.mood {
-                Mood::Calm | Mood::Eaten(_) => continue,
-                Mood::Held(time) => (time, TIRED),
+                Mood::Calm | Mood::Held { .. } => continue,
                 Mood::Loose { age, .. } => (age, WARNED),
                 Mood::Refused(time) => (time, REFUSED),
             };
@@ -314,8 +391,8 @@ impl Tank {
         }
     }
 
-    /// `mouth` is where the shark has a fish it caught.
-    pub fn step(&mut self, seconds: f32, mouth: [f32; 2]) {
+    /// `mouth` and `angle` are where the shark has a fish it caught.
+    pub fn step(&mut self, seconds: f32, mouth: [f32; 2], angle: f32) {
         self.feel(seconds);
         let width = self.size[0];
         let pushes = self.pushes();
@@ -323,6 +400,8 @@ impl Tank {
             let kind = self.fish[index].kind;
             let half = self.reach(&self.fish[index]);
             let speed = self.speed(kind);
+            let long = self.half(kind)[0] * 2.0;
+            let scale = self.scale;
             let beats = self.species[kind as usize].beats;
             let [top, bottom] = self.lanes(kind);
             // A new plan, in case this fish wants one now.
@@ -334,16 +413,41 @@ impl Tank {
             }
 
             let fish = &mut self.fish[index];
-            if !fish.is_free() {
-                for (axis, mouth) in mouth.into_iter().enumerate() {
-                    fish.at[axis] += (mouth - fish.at[axis]) * ease(30.0, seconds);
+            if let Mood::Held { bites, needed, .. } = fish.mood {
+                // What is left lies in line with the shark, and its open end is in the mouth.
+                let gone = long * bites as f32 / needed as f32;
+                let ahead = long / 2.0 - gone - 2.0 * scale;
+                let goal = [
+                    mouth[0] + angle.cos() * ahead,
+                    mouth[1] + angle.sin() * ahead,
+                ];
+                for (at, goal) in fish.at.iter_mut().zip(goal) {
+                    *at += (goal - *at) * ease(40.0, seconds);
                 }
-                fish.beat = (fish.beat + 40.0 * seconds) % TAU;
-                fish.tilt = 0.25 * fish.beat.sin();
-                fish.velocity = [0.0; 2];
-                if let Mood::Eaten(time) = &mut fish.mood {
-                    *time += seconds;
+                // The same line, but never upside down.
+                let line = if angle.cos() >= 0.0 {
+                    angle
+                } else {
+                    angle - PI * angle.signum()
+                };
+                fish.tilt += (line * fish.turn - fish.tilt) * ease(40.0, seconds);
+                fish.beat = (fish.beat + 30.0 * seconds) % TAU;
+                fish.spin = 0.0;
+                continue;
+            }
+            if fish.tumble > 0.0 {
+                fish.tumble = (fish.tumble - seconds).max(0.0);
+                for axis in 0..2 {
+                    fish.velocity[axis] *= (-5.0 * seconds).exp();
+                    fish.at[axis] += fish.velocity[axis] * seconds;
                 }
+                fish.at[0] = fish.at[0].clamp(0.0, width);
+                fish.at[1] = fish.at[1].clamp(top, bottom);
+                fish.lane = fish.at[1];
+                // Around once, fast at first.
+                let left = fish.tumble / TUMBLE;
+                fish.spin = -fish.side * TAU * left * left;
+                fish.turn = fish.side;
                 continue;
             }
             fish.bored -= seconds;
@@ -363,11 +467,7 @@ impl Tank {
                 fish.side = -1.0;
             }
 
-            let hurry = if fish.leaving || fish.fright > 0.0 {
-                8.0
-            } else {
-                1.0
-            };
+            let hurry = if fish.leaving { 8.0 } else { 1.0 };
             let climb = ((fish.lane - fish.at[1]) * 0.5 + push).clamp(-0.4 * speed, 0.4 * speed);
             let goal = [fish.side * speed * hurry, climb];
             for (axis, goal) in goal.into_iter().enumerate() {
@@ -385,8 +485,7 @@ impl Tank {
         let mut fish = std::mem::take(&mut self.fish);
         fish.retain(|fish| {
             let half = self.reach(fish);
-            let gone = matches!(fish.mood, Mood::Eaten(time) if time > GULP);
-            !gone && (!fish.leaving || (-half..=width + half).contains(&fish.at[0]))
+            !fish.leaving || (-half..=width + half).contains(&fish.at[0])
         });
         self.fish = fish;
     }
@@ -521,11 +620,15 @@ fn label(program: &Program) -> String {
 }
 
 /// A small random number generator (xorshift). Good enough for fish.
-struct Random(u64);
+pub struct Random(u64);
 
 impl Random {
+    pub fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
     /// A number from 0 up to 1.
-    fn share(&mut self) -> f32 {
+    pub fn share(&mut self) -> f32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -556,7 +659,7 @@ mod tests {
 
     fn swim(tank: &mut Tank, seconds: f32) {
         for _ in 0..(seconds * 60.0) as usize {
-            tank.step(1.0 / 60.0, [0.0; 2]);
+            tank.step(1.0 / 60.0, [0.0; 2], 0.0);
         }
     }
 
@@ -633,7 +736,7 @@ mod tests {
         assert!(tank.fish[0].at[0] <= -reach || tank.fish[0].at[0] >= SIZE[0] + reach);
         swim(&mut tank, 40.0);
         for _ in 0..6000 {
-            tank.step(1.0 / 60.0, [0.0; 2]);
+            tank.step(1.0 / 60.0, [0.0; 2], 0.0);
             let x = tank.fish[0].at[0];
             assert!(x > reach * 0.4 && x < SIZE[0] - reach * 0.4, "{x}");
         }
@@ -641,7 +744,7 @@ mod tests {
         let mut last = 0.0;
         while let Some(fish) = tank.fish.first() {
             last = fish.at[0];
-            tank.step(1.0 / 60.0, [0.0; 2]);
+            tank.step(1.0 / 60.0, [0.0; 2], 0.0);
         }
         assert!(
             last < -reach * 0.9 || last > SIZE[0] + reach * 0.9,
@@ -662,89 +765,134 @@ mod tests {
         Prey::default()
     }
 
+    const MIDDLE: [f32; 2] = [1000.0, 700.0];
+
+    /// Bites until nothing is left to see.
+    fn eat_up(tank: &mut Tank, at: [f32; 2]) -> Catch {
+        let (catch, needed) = tank.catch(at, 0.0).unwrap();
+        for _ in 1..needed {
+            assert!(tank.held().unwrap().is_visible());
+            tank.chomp();
+        }
+        assert!(!tank.held().unwrap().is_visible());
+        catch
+    }
+
     #[test]
     fn a_bite_needs_a_fish_at_the_mouth_and_holds_one() {
         let (mut tank, id) = one_fish();
-        assert_eq!(tank.catch([1000.0, 300.0]), None);
-        assert_eq!(tank.catch([1010.0, 700.0]), Some(Catch::Ask(id)));
-        assert_eq!(tank.catch([1010.0, 700.0]), None, "the mouth is full");
+        assert_eq!(tank.catch([1000.0, 300.0], 0.0), None);
+        assert_eq!(tank.aim([1010.0, 700.0]), Some(MIDDLE));
+        assert_eq!(tank.catch([1010.0, 700.0], 0.0), Some((Catch::Ask(id), 2)));
+        assert_eq!(tank.catch([1010.0, 700.0], 0.0), None, "the mouth is full");
         for _ in 0..60 {
-            tank.step(1.0 / 60.0, [400.0, 400.0]);
+            tank.step(1.0 / 60.0, [400.0, 400.0], 0.0);
         }
+        let half = tank.half(tank.fish[0].kind)[0];
         assert!(
-            (tank.fish[0].at[0] - 400.0).abs() < 1.0,
-            "goes where the shark goes"
+            (tank.fish[0].at[0] - 400.0).abs() < half,
+            "stays at the mouth"
         );
     }
 
     #[test]
-    fn an_eaten_fish_is_gone_and_an_old_list_does_not_bring_it_back() {
-        let (mut tank, id) = one_fish();
-        tank.catch([1000.0, 700.0]);
-        tank.eat(id);
-        swim(&mut tank, 0.5);
-        assert!(tank.fish.is_empty());
-        tank.update(&[program(1, "One", 300)]);
-        assert!(tank.fish.is_empty());
+    fn the_end_at_the_shark_is_eaten_first() {
+        for (angle, turn, expected) in [
+            (0.0, 1.0, false),
+            (0.0, -1.0, true),
+            (PI, 1.0, true),
+            (PI, -1.0, false),
+        ] {
+            let (mut tank, _) = one_fish();
+            tank.fish[0].side = turn;
+            tank.catch(MIDDLE, angle);
+            let Shape::Eaten { bites: 1, nose } = tank.fish[0].shape() else {
+                panic!("not eaten");
+            };
+            assert_eq!(nose, expected, "{angle} {turn}");
+        }
     }
 
     #[test]
-    fn force_needs_an_escape_a_pause_and_a_second_bite() {
+    fn an_eaten_fish_is_gone_and_an_old_list_does_not_bring_it_back() {
+        let (mut tank, _) = one_fish();
+        eat_up(&mut tank, MIDDLE);
+        tank.swallow();
+        assert!(tank.fish.is_empty());
+        tank.update(&[program(1, "One", 300)]);
+        assert!(tank.fish.is_empty());
+        // Opened again in the same process, as Store apps do.
+        swim(&mut tank, STALE + 0.1);
+        tank.update(&[program(1, "One", 300)]);
+        assert_eq!(tank.fish.len(), 1);
+    }
+
+    #[test]
+    fn a_program_in_the_tray_brings_its_fish_back() {
         let (mut tank, id) = one_fish();
-        tank.catch([1000.0, 700.0]);
-        tank.escape(id, prey(), false);
-        assert!(tank.warning().unwrap().contains("unsaved work is lost"));
-        assert!(tank.fish[0].is_warning());
+        eat_up(&mut tank, MIDDLE);
+        tank.swallow();
+        swim(&mut tank, 6.0);
+        tank.warn(id, prey(), true);
+        assert!(tank.warning().unwrap().contains("still runs"));
+        assert!(tank.fish[0].at[0] < 0.0 || tank.fish[0].at[0] > SIZE[0]);
+        tank.update(&[]);
+        swim(&mut tank, 4.0);
+        assert_eq!(tank.fish.len(), 1);
         let at = tank.fish[0].at;
-        assert_eq!(tank.catch(at), None, "a double click does nothing");
+        assert_eq!(eat_up(&mut tank, at), Catch::Force(id, prey()));
+    }
+
+    #[test]
+    fn force_needs_a_warning_a_pause_and_a_second_bite() {
+        let (mut tank, id) = one_fish();
+        eat_up(&mut tank, MIDDLE);
+        tank.spit(MIDDLE, 0.0);
+        tank.warn(id, prey(), false);
+        assert!(tank.warning().unwrap().contains("unsaved work is lost"));
+        assert_eq!(tank.fish[0].shape(), Shape::Marked);
+        let at = tank.fish[0].at;
+        assert_eq!(tank.catch(at, 0.0), None, "a double click does nothing");
         swim(&mut tank, SLIPPERY + 0.1);
         let at = tank.fish[0].at;
-        assert_eq!(tank.catch(at), Some(Catch::Force(id, prey())));
+        assert!((at[0] - MIDDLE[0]).abs() < 600.0, "it stays close: {at:?}");
+        assert_eq!(eat_up(&mut tank, at), Catch::Force(id, prey()));
         assert_eq!(tank.warning(), None);
     }
 
     #[test]
     fn a_warning_passes_and_the_next_bite_is_polite_again() {
         let (mut tank, id) = one_fish();
-        tank.catch([1000.0, 700.0]);
-        tank.escape(id, prey(), true);
-        tank.update(&[]);
-        swim(&mut tank, 5.0);
-        assert_eq!(tank.fish.len(), 1, "in the tray, but still here");
-        tank.update(&[program(1, "One", 300)]);
-        swim(&mut tank, WARNED);
+        eat_up(&mut tank, MIDDLE);
+        tank.spit(MIDDLE, 0.0);
+        tank.warn(id, prey(), false);
+        swim(&mut tank, WARNED + 0.1);
         assert_eq!(tank.warning(), None);
+        assert_eq!(tank.fish[0].shape(), Shape::Whole);
         let at = tank.fish[0].at;
-        assert_eq!(tank.catch(at), Some(Catch::Ask(id)));
+        assert_eq!(eat_up(&mut tank, at), Catch::Ask(id));
     }
 
     #[test]
     fn a_fish_that_is_not_edible_says_why() {
         let (mut tank, id) = one_fish();
-        tank.catch([1000.0, 700.0]);
+        eat_up(&mut tank, MIDDLE);
+        tank.spit(MIDDLE, 0.0);
         tank.refuse(id, "is part of Windows");
         assert_eq!(tank.fish[0].text(), "One is part of Windows");
         swim(&mut tank, REFUSED + 0.1);
         assert_eq!(tank.fish[0].text(), "One  300 MB");
-        let at = tank.fish[0].at;
-        assert_eq!(tank.catch(at), Some(Catch::Ask(id)));
     }
 
     #[test]
-    fn a_bite_without_an_answer_lets_go() {
+    fn a_fish_stops_tumbling_the_right_way_up() {
         let (mut tank, _) = one_fish();
-        tank.catch([1000.0, 700.0]);
-        swim(&mut tank, TIRED + 0.1);
-        assert!(tank.fish[0].is_free());
-        assert_eq!(tank.warning(), None);
-    }
-
-    #[test]
-    fn late_news_does_not_warn_about_a_free_fish() {
-        let (mut tank, id) = one_fish();
-        tank.escape(id, prey(), false);
-        assert_eq!(tank.warning(), None);
-        assert!(!tank.fish[0].is_warning());
+        eat_up(&mut tank, MIDDLE);
+        tank.spit(MIDDLE, 2.0);
+        swim(&mut tank, 0.1);
+        assert!(tank.fish[0].spin.abs() > 1.0);
+        swim(&mut tank, TUMBLE);
+        assert_eq!(tank.fish[0].spin, 0.0);
     }
 
     #[test]

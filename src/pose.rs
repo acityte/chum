@@ -2,6 +2,7 @@
 
 use windows_numerics::Matrix3x2;
 
+use crate::debris::Bone;
 use crate::sprite::Art;
 use crate::swim::Swim;
 use crate::tank::Fish;
@@ -31,12 +32,13 @@ pub struct Pose {
 
 impl Pose {
     /// The shark hangs on its mouth and points where it swims. It rolls over to stay upright.
-    pub fn shark(swim: &Swim, biting: bool) -> Self {
+    /// `jaw` is how far the mouth is open, `stretch` how much longer the body is.
+    pub fn shark(swim: &Swim, jaw: usize, stretch: f32) -> Self {
         Self {
-            art: if biting { Art::SharkBite } else { Art::Shark },
+            art: Art::Shark(jaw),
             at: swim.mouth,
             pivot: MOUTH,
-            flip: [1.0, swim.roll],
+            flip: [1.0 + stretch, swim.roll * (1.0 - stretch)],
             angle: swim.angle,
             zoom: 1.0,
             beat: swim.beat,
@@ -47,14 +49,27 @@ impl Pose {
     /// A fish turns around on the spot and only tilts a little.
     pub fn fish(fish: &Fish) -> Self {
         Self {
-            art: Art::Fish(fish.kind, fish.coat),
+            art: Art::Fish(fish.kind, fish.coat, fish.shape()),
             at: fish.at,
             pivot: [0.5, 0.5],
             flip: [fish.turn, 1.0],
-            angle: fish.tilt * fish.turn,
-            zoom: fish.zoom(),
+            angle: fish.tilt * fish.turn + fish.spin,
+            zoom: 1.0,
             beat: fish.beat,
             effort: 0.6,
+        }
+    }
+
+    pub fn bone(bone: &Bone) -> Self {
+        Self {
+            art: Art::Bone,
+            at: bone.at,
+            pivot: [0.5, 0.5],
+            flip: [1.0, 1.0],
+            angle: bone.angle,
+            zoom: bone.zoom(),
+            beat: 0.0,
+            effort: 0.0,
         }
     }
 
@@ -104,7 +119,7 @@ mod tests {
         let [tail, fin] = [[0.0, 20.0], [30.0, 0.0]];
         for (target, tail_side) in [([4000.0, 500.0], -1.0), ([-4000.0, 500.0], 1.0)] {
             let swim = swim_to([500.0, 500.0], target);
-            let pose = Pose::shark(&swim, false);
+            let pose = Pose::shark(&swim, 0, 0.0);
             let across = land(&pose, SHARK, tail)[0] - swim.mouth[0];
             assert!(
                 across * tail_side > 200.0,
@@ -117,7 +132,7 @@ mod tests {
     #[test]
     fn nose_points_down_when_diving() {
         let swim = swim_to([500.0, 0.0], [500.0, 4000.0]);
-        let tail = land(&Pose::shark(&swim, false), SHARK, [0.0, 20.0]);
+        let tail = land(&Pose::shark(&swim, 0, 0.0), SHARK, [0.0, 20.0]);
         assert!(tail[1] < swim.mouth[1] - 200.0);
     }
 
@@ -125,7 +140,7 @@ mod tests {
     fn fish_face_where_they_go_and_tilt_the_right_way() {
         for turn in [1.0, -1.0] {
             let pose = Pose {
-                art: Art::Shark,
+                art: Art::Shark(0),
                 at: [1000.0, 500.0],
                 pivot: [0.5, 0.5],
                 flip: [turn, 1.0],
@@ -148,7 +163,7 @@ mod tests {
         let mut widest = 0.0f32;
         for _ in 0..500 {
             swim.step([5000.0, 0.0], 1.0 / 260.0);
-            let pose = Pose::shark(&swim, false);
+            let pose = Pose::shark(&swim, 0, 0.0);
             assert!(pose.bend(65.0, 65.0).abs() < 0.001);
             widest = widest.max(pose.bend(0.0, 65.0).abs());
         }

@@ -46,6 +46,7 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::{Interface, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::debris::Speck;
 use crate::pose::Pose;
 use crate::sprite::Sheet;
 
@@ -61,6 +62,7 @@ const WARNING: [f32; 3] = [0.62, 0.12, 0.17];
 /// Everything in one frame, from back to front.
 pub struct Scene<'a> {
     pub fish: Vec<Pose>,
+    pub specks: &'a [Speck],
     /// Text, the place of its middle, and whether it is a warning.
     pub labels: Vec<(&'a str, [f32; 2], bool)>,
     pub shark: Pose,
@@ -219,8 +221,11 @@ impl Stage {
                 let plate = if *warning { WARNING } else { PLATE };
                 self.draw_tag(label, &self.small, *at, plate, 1.0)?;
             }
-            // The shark swims in front of everything.
+            // The shark swims in front of everything but what flies out of its mouth.
             self.draw_strips(fish.start, fish.end);
+            for speck in scene.specks {
+                self.draw_speck(speck);
+            }
             let top = [self.size[0] / 2.0, self.scale * 12.0];
             if let Some(warning) = scene.warning {
                 self.draw_tag(warning, &self.big, top, WARNING, 1.0)?;
@@ -293,6 +298,28 @@ impl Stage {
                 &self.drawings,
                 D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
                 D2D1_SPRITE_OPTIONS_NONE,
+            );
+        }
+    }
+
+    unsafe fn draw_speck(&self, speck: &Speck) {
+        let [r, g, b] = speck.color;
+        let [left, top] = speck.at.map(f32::round);
+        unsafe {
+            self.brush.SetColor(&D2D1_COLOR_F {
+                r,
+                g,
+                b,
+                a: speck.opacity(),
+            });
+            self.context.FillRectangle(
+                &D2D_RECT_F {
+                    left,
+                    top,
+                    right: left + speck.side,
+                    bottom: top + speck.side,
+                },
+                &self.brush,
             );
         }
     }

@@ -7,7 +7,9 @@
 #![windows_subsystem = "windows"]
 
 mod bite;
+mod debris;
 mod demo;
+mod hunt;
 mod pace;
 mod pose;
 mod programs;
@@ -47,7 +49,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use bite::{Jaws, News};
+use debris::Debris;
 use demo::{Demo, Mode};
+use hunt::{Cue, Hunt};
 use pace::Pace;
 use pose::Pose;
 use programs::Scanner;
@@ -62,8 +66,6 @@ const HOTKEY_TOGGLE: i32 = 1;
 const HOTKEY_HIDE: i32 = 2;
 const HOTKEY_QUIT: i32 = 3;
 
-/// How long the mouth stays open after a click, to reach a fish.
-const BITE_TIME: f32 = 0.3;
 const HINT_TIME: f32 = 5.0;
 const HINT_FADE: f32 = 0.5;
 
@@ -101,8 +103,10 @@ struct Game {
     /// Looks for open programs. The demo has a fixed set instead.
     scanner: Option<Scanner>,
     jaws: Jaws,
-    /// Time until the mouth closes again.
-    biting: f32,
+    hunt: Hunt,
+    /// What came of the bite in the fish that is in the mouth.
+    verdict: Option<News>,
+    debris: Debris,
     /// A window with a question for the user.
     question: Option<HWND>,
     /// Top left corner of the screen it plays on.
@@ -157,7 +161,8 @@ impl Game {
         stage.draw(&Scene {
             fish: Vec::new(),
             labels: Vec::new(),
-            shark: Pose::shark(&swim, false),
+            shark: Pose::shark(&swim, 0, 0.0),
+            specks: &[],
             hint: None,
             warning: None,
         })?;
@@ -165,6 +170,7 @@ impl Game {
             .elapsed()
             .map_or(1, |time| time.as_nanos() as u64);
         let mut tank = Tank::new(sprite::species(), stage.size, stage.scale, seed);
+        let debris = Debris::new(stage.scale, seed);
         let scanner = if demo {
             tank.update(&Demo::programs());
             None
@@ -188,7 +194,9 @@ impl Game {
             tank,
             scanner,
             jaws: Jaws::new(only),
-            biting: 0.0,
+            hunt: Hunt::new(),
+            verdict: None,
+            debris,
             question: None,
             origin: [left, top],
             refresh,
@@ -220,43 +228,101 @@ impl Game {
         }
     }
 
-    /// Bites where the player clicked, and reacts to what came of earlier bites.
+    /// Bites where the player clicked, and reacts to what came of it.
     fn hunt(&mut self, seconds: f32) {
-        self.biting = (self.biting - seconds).max(0.0);
         // The demo has only made-up programs.
         if CLICK.take() && self.scanner.is_some() {
-            self.biting = BITE_TIME;
+            self.hunt.lunge();
         }
-        if self.biting > 0.0
-            && let Some(catch) = self.tank.catch(self.swim.mouth)
-        {
-            self.biting = 0.0;
-            match catch {
-                Catch::Ask(id) => self.jaws.ask(id),
-                Catch::Force(id, prey) => self.jaws.force(id, prey),
-            }
-        }
-        while let Some((id, news)) = self.jaws.news() {
-            match news {
-                News::Closed => self.tank.eat(id),
-                News::Refused(reason) => self.tank.refuse(id, reason),
-                News::Stayed(prey) => self.tank.escape(id, prey, false),
-                News::Hid(prey) => self.tank.escape(id, prey, true),
-                News::Asking(window) => {
-                    self.tank.release(id);
-                    self.question = Some(HWND(window as _));
+        self.hear();
+        let mouth = self.swim.mouth;
+        let angle = self.swim.angle;
+        let ahead = [angle.cos(), angle.sin()];
+        match self.hunt.step(seconds) {
+            None => {}
+            Some(Cue::Reach) => {
+                if let Some((catch, bites)) = self.tank.catch(mouth, angle) {
+                    self.verdict = None;
+                    self.hunt.bite(bites);
+                    self.crumble(mouth, ahead);
+                    match catch {
+                        Catch::Ask(id) => self.jaws.ask(id),
+                        Catch::Force(id, prey) => self.jaws.force(id, prey),
+                    }
                 }
+            }
+            Some(Cue::Bite) => {
+                self.tank.chomp();
+                self.crumble(mouth, ahead);
+            }
+            Some(Cue::Decide) => {
+                let id = self.tank.held().map(|fish| fish.id());
+                let (Some(verdict), Some(id)) = (self.verdict.take(), id) else {
+                    return;
+                };
+                if matches!(verdict, News::Closed | News::Shut) {
+                    self.hunt.gulp();
+                    self.tank.swallow();
+                    self.debris.bone(mouth, ahead);
+                    self.debris.bubbles(mouth, 14);
+                    return;
+                }
+                self.hunt.spit();
+                self.tank.spit(mouth, angle);
+                self.debris.bubbles(mouth, 8);
+                match verdict {
+                    News::Refused(reason) => self.tank.refuse(id, reason),
+                    News::Stayed(prey) => self.tank.warn(id, prey, false),
+                    News::Hid(prey) => self.tank.warn(id, prey, true),
+                    News::Asking(_) | News::Closed | News::Shut => {}
+                }
+            }
+            Some(Cue::GiveUp) => {
+                self.hunt.spit();
+                self.tank.spit(mouth, angle);
             }
         }
     }
 
+    /// Takes in what came of the bites.
+    fn hear(&mut self) {
+        while let Some((id, news)) = self.jaws.news() {
+            let held = self.tank.held().is_some_and(|fish| fish.id() == id);
+            match news {
+                // The player has to answer, whatever the shark is doing.
+                News::Asking(window) => self.question = Some(HWND(window as _)),
+                // It waits until everything is chewed.
+                news if held => self.verdict = Some(news),
+                News::Closed | News::Shut => self.tank.leave(id),
+                News::Hid(prey) => self.tank.warn(id, prey, true),
+                News::Stayed(_) | News::Refused(_) => {}
+            }
+        }
+    }
+
+    fn crumble(&mut self, mouth: [f32; 2], ahead: [f32; 2]) {
+        if let Some(fish) = self.tank.held() {
+            self.debris.crumbs(mouth, ahead, &fish.crumbs(), 22);
+            self.debris.bubbles(mouth, 4);
+        }
+    }
+
     fn frame(&mut self, target: [f32; 2], seconds: f32, hint: Option<&str>) -> Result<()> {
-        self.swim.step(target, seconds);
+        // The shark throws itself at the fish under the mouse.
+        let aim = if self.hunt.is_lunging() {
+            self.tank.aim(target)
+        } else {
+            None
+        };
+        let own_seconds = seconds * self.hunt.tempo();
+        self.swim.step(aim.unwrap_or(target), own_seconds);
         if let Some(programs) = self.scanner.as_ref().and_then(Scanner::take) {
             self.tank.update(&programs);
         }
         self.hunt(seconds);
-        self.tank.step(seconds, self.swim.mouth);
+        self.tank
+            .step(own_seconds.min(seconds), self.swim.mouth, self.swim.angle);
+        self.debris.step(seconds);
 
         let left = HINT_TIME - self.opened.elapsed().as_secs_f32();
         let hint = hint
@@ -264,13 +330,19 @@ impl Game {
             .map(|hint| (hint, (left / HINT_FADE).min(1.0)));
         let fish = &self.tank.fish;
         self.stage.draw(&Scene {
-            fish: fish.iter().map(Pose::fish).collect(),
+            fish: fish
+                .iter()
+                .filter(|fish| fish.is_visible())
+                .map(Pose::fish)
+                .chain(self.debris.bones.iter().map(Pose::bone))
+                .collect(),
+            specks: &self.debris.specks,
             labels: fish
                 .iter()
                 .filter(|fish| fish.is_free())
                 .map(|fish| (fish.text(), self.tank.label_place(fish), fish.is_warning()))
                 .collect(),
-            shark: Pose::shark(&self.swim, self.biting > 0.0),
+            shark: Pose::shark(&self.swim, self.hunt.jaw(), self.hunt.stretch()),
             hint,
             warning: self.tank.warning(),
         })

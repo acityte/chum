@@ -26,6 +26,9 @@ use crate::programs::{self, Com, Id, Owned, Target};
 const GRIP: Duration = Duration::from_millis(2500);
 /// How long to keep watching after that. A slow program can still close or ask.
 const WATCH: Duration = Duration::from_secs(12);
+/// Windows that blink are not gone. After the second time it is in the tray.
+const GONE: Duration = Duration::from_millis(250);
+const TRAY: Duration = Duration::from_secs(6);
 const LOOK: Duration = Duration::from_millis(50);
 
 /// Words in the path of software that protects the PC or a game. Never bitten.
@@ -83,11 +86,13 @@ pub enum News {
     /// Not edible, and why. Reads as "<name> <reason>".
     Refused(&'static str),
     Closed,
+    /// Its windows are gone. It may need a moment to end, or it stays in the tray.
+    Shut,
     /// It has a question for the user, in this window.
     Asking(isize),
     /// Its window is still open.
     Stayed(Prey),
-    /// Its windows are gone but it still runs.
+    /// Its windows are gone for a while but it still runs.
     Hid(Prey),
 }
 
@@ -109,7 +114,9 @@ impl Jaws {
     pub fn ask(&self, id: Id) {
         let (only, send) = (self.only.clone(), self.send.clone());
         std::thread::spawn(move || {
-            ask(id, only.as_deref(), |news| send.send((id, news)).is_ok());
+            ask(id, only.as_deref(), |news| {
+                let _ = send.send((id, news));
+            });
         });
     }
 
@@ -126,9 +133,8 @@ impl Jaws {
     }
 }
 
-/// Asks and then reports, more than once if the program is slow. `tell` returns false when
-/// nobody listens anymore.
-fn ask(id: Id, only: Option<&str>, tell: impl Fn(News) -> bool) {
+/// Asks and then reports, more than once if the program is slow.
+fn ask(id: Id, only: Option<&str>, tell: impl Fn(News)) {
     let _com = Com::new();
     let Some(target) = programs::target(id) else {
         tell(match Hold::new(id, PROCESS_SYNCHRONIZE) {
@@ -171,10 +177,10 @@ fn ask(id: Id, only: Option<&str>, tell: impl Fn(News) -> bool) {
     }
 
     let start = Instant::now();
-    let mut told = false;
-    let mut hidden_since = None;
+    let [mut stayed, mut shut] = [false, false];
+    let mut hidden_since: Option<Instant> = None;
     let mut asked_before = false;
-    while start.elapsed() < WATCH {
+    while start.elapsed() < WATCH || hidden_since.is_some() {
         std::thread::sleep(LOOK);
         let open: Vec<_> = target
             .windows
@@ -200,25 +206,27 @@ fn ask(id: Id, only: Option<&str>, tell: impl Fn(News) -> bool) {
         // Twice in a row, because windows also blink while they close.
         asked_before = asked.is_some();
 
-        let news = if open.is_empty() {
-            // Windows keeps the process of a closed Store app for a while.
-            if !root.is_alive() || target.windows.iter().all(|window| window.store) {
-                tell(News::Closed);
-                return;
-            }
-            let since = *hidden_since.get_or_insert_with(Instant::now);
-            (since.elapsed() > GRIP).then(|| News::Hid(prey.clone()))
-        } else {
+        if !open.is_empty() {
             hidden_since = None;
-            (start.elapsed() > GRIP).then(|| News::Stayed(prey.clone()))
-        };
-        if let Some(news) = news
-            && !told
-        {
-            told = true;
-            if !tell(news) {
-                return;
+            if start.elapsed() > GRIP && !stayed {
+                stayed = true;
+                tell(News::Stayed(prey.clone()));
             }
+            continue;
+        }
+        // Windows keeps the process of a closed Store app for a while.
+        if !root.is_alive() || target.windows.iter().all(|window| window.store) {
+            tell(News::Closed);
+            return;
+        }
+        let gone = hidden_since.get_or_insert_with(Instant::now).elapsed();
+        if gone > GONE && !shut {
+            shut = true;
+            tell(News::Shut);
+        }
+        if gone > TRAY {
+            tell(News::Hid(prey));
+            return;
         }
     }
 }
@@ -450,12 +458,11 @@ mod tests {
             self.child.try_wait().unwrap().is_none()
         }
 
-        /// All news of a polite bite, up to `enough` of them.
-        fn ask(&self, enough: usize) -> Vec<News> {
+        /// All news of a polite bite. Takes until the program closed or the watch ends.
+        fn ask(&self) -> Vec<News> {
             let all = std::cell::RefCell::new(Vec::new());
             ask(self.id, Some(&self.path()), |news| {
                 all.borrow_mut().push(news);
-                all.borrow().len() < enough
             });
             all.into_inner()
         }
@@ -548,27 +555,28 @@ mod tests {
     #[test]
     fn a_polite_program_closes() {
         let mut dummy = Dummy::start("close");
-        assert_eq!(dummy.ask(9), [News::Closed]);
+        let news = dummy.ask();
+        assert_eq!(news.last(), Some(&News::Closed), "{news:?}");
         assert!(!dummy.is_alive());
     }
 
     #[test]
     fn a_question_is_noticed_and_nothing_is_lost() {
         let mut dummy = Dummy::start("question");
-        let news = dummy.ask(9);
+        let news = dummy.ask();
         assert!(
             matches!(news[..], [News::Asking(window)] if window != 0),
             "{news:?}"
         );
         assert!(dummy.is_alive());
         // The question is still open: a second polite bite leads to it again.
-        assert_eq!(dummy.ask(9), news);
+        assert_eq!(dummy.ask(), news);
     }
 
     #[test]
     fn a_stubborn_program_stays_until_it_is_forced() {
         let mut dummy = Dummy::start("stay");
-        let news = dummy.ask(1);
+        let news = dummy.ask();
         let [News::Stayed(prey)] = &news[..] else {
             panic!("{news:?}");
         };
@@ -586,8 +594,8 @@ mod tests {
     #[test]
     fn a_program_in_the_tray_is_noticed() {
         let mut dummy = Dummy::start("tray");
-        let news = dummy.ask(1);
-        let [News::Hid(prey)] = &news[..] else {
+        let news = dummy.ask();
+        let [News::Shut, News::Hid(prey)] = &news[..] else {
             panic!("{news:?}");
         };
         assert!(dummy.is_alive());
@@ -598,7 +606,7 @@ mod tests {
     #[test]
     fn a_slow_program_gets_its_time() {
         let mut dummy = Dummy::start("late");
-        let news = dummy.ask(9);
+        let news = dummy.ask();
         assert!(
             matches!(news[..], [News::Stayed(_), News::Closed]),
             "{news:?}"
@@ -621,7 +629,6 @@ mod tests {
         let told = std::cell::RefCell::new(Vec::new());
         ask(dummy.id, Some(r"c:\other.exe"), |news| {
             told.borrow_mut().push(news);
-            true
         });
         assert_eq!(told.into_inner(), [News::Refused(NOT_IN_TEST)]);
         assert!(dummy.is_alive());
