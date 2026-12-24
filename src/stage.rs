@@ -3,6 +3,8 @@
 //! Everything here is created when the game opens and dropped when it hides,
 //! so a hidden Chum holds no graphics memory.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, WAIT_OBJECT_0};
@@ -27,9 +29,8 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
-    IDWriteFactory, IDWriteTextFormat,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -43,7 +44,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::{Interface, Result, w};
-use windows_numerics::Matrix3x2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::pose::Pose;
 use crate::sprite::Sheet;
@@ -72,8 +73,8 @@ pub struct Stage {
     /// The columns of everything that swims.
     strips: ID2D1SpriteBatch,
     brush: ID2D1SolidColorBrush,
-    big: IDWriteTextFormat,
-    small: IDWriteTextFormat,
+    big: Tags,
+    small: Tags,
     ready: FrameReady,
     chain: IDXGISwapChain2,
     _visual: IDCompositionVisual,
@@ -155,22 +156,8 @@ impl Stage {
             let brush = context.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
             let scale = (height as f32 / 288.0).round().max(2.0);
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let text = |size: f32| -> Result<IDWriteTextFormat> {
-                let text = write.CreateTextFormat(
-                    w!("Consolas"),
-                    None,
-                    DWRITE_FONT_WEIGHT_BOLD,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!("en-us"),
-                )?;
-                text.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-                text.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                text.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                Ok(text)
-            };
-            let [big, small] = [text(scale * 4.0)?, text(scale * 3.0)?];
+            let big = Tags::new(&write, scale * 4.0)?;
+            let small = Tags::new(&write, scale * 3.0)?;
 
             let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
             let target = composition.CreateTargetForHwnd(window, true)?;
@@ -223,13 +210,13 @@ impl Stage {
             let fish = self.lay_out(scene)?;
             self.draw_strips(0, fish.start);
             for (label, at) in &scene.labels {
-                self.draw_tag(label, &self.small, *at, 1.0);
+                self.draw_tag(label, &self.small, *at, 1.0)?;
             }
             // The shark swims in front of everything.
             self.draw_strips(fish.start, fish.end);
             if let Some((hint, opacity)) = scene.hint {
                 let at = [self.size[0] / 2.0, self.scale * 12.0];
-                self.draw_tag(hint, &self.big, at, opacity);
+                self.draw_tag(hint, &self.big, at, opacity)?;
             }
             self.context.EndDraw(None, None)?;
             self.chain.Present(1, DXGI_PRESENT(0)).ok()
@@ -302,40 +289,107 @@ impl Stage {
     }
 
     /// Text on a dark plate, with its middle at `at`.
-    unsafe fn draw_tag(&self, text: &str, format: &IDWriteTextFormat, at: [f32; 2], opacity: f32) {
-        let text: Vec<u16> = text.encode_utf16().collect();
+    unsafe fn draw_tag(&self, text: &str, tags: &Tags, at: [f32; 2], opacity: f32) -> Result<()> {
+        let Tag { layout, size } = tags.get(text)?;
         unsafe {
-            let size = format.GetFontSize();
-            // Consolas letters are 0.55 of the font size wide.
-            let half = [text.len() as f32 * size * 0.275 + size * 0.6, size * 0.75];
-            let area = D2D_RECT_F {
-                left: (at[0] - half[0]).round(),
-                top: (at[1] - half[1]).round(),
-                right: (at[0] + half[0]).round(),
-                bottom: (at[1] + half[1]).round(),
-            };
+            let left = (at[0] - size[0] / 2.0).round();
+            let top = (at[1] - size[1] / 2.0).round();
+            let [side, above] = [tags.font_size * 0.6, tags.font_size * 0.17];
             self.brush.SetColor(&D2D1_COLOR_F {
                 r: 0.075,
                 g: 0.1,
                 b: 0.18,
                 a: 0.92 * opacity,
             });
-            self.context.FillRectangle(&area, &self.brush);
+            self.context.FillRectangle(
+                &D2D_RECT_F {
+                    left: (left - side).round(),
+                    top: (top - above).round(),
+                    right: (left + size[0] + side).round(),
+                    bottom: (top + size[1] + above).round(),
+                },
+                &self.brush,
+            );
             self.brush.SetColor(&D2D1_COLOR_F {
                 r: 0.91,
                 g: 0.94,
                 b: 0.96,
                 a: opacity,
             });
-            self.context.DrawText(
-                &text,
-                format,
-                &area,
+            self.context.DrawTextLayout(
+                Vector2 { x: left, y: top },
+                &layout,
                 &self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
             );
         }
+        Ok(())
+    }
+}
+
+/// Texts of one size. Finding the place of every letter is slow, so it happens
+/// once per text and not once per frame.
+struct Tags {
+    write: IDWriteFactory,
+    format: IDWriteTextFormat,
+    font_size: f32,
+    known: RefCell<HashMap<String, Tag>>,
+}
+
+#[derive(Clone)]
+struct Tag {
+    layout: IDWriteTextLayout,
+    size: [f32; 2],
+}
+
+impl Tags {
+    fn new(write: &IDWriteFactory, font_size: f32) -> Result<Self> {
+        // SAFETY: plain COM calls with valid arguments.
+        let format = unsafe {
+            let format = write.CreateTextFormat(
+                w!("Consolas"),
+                None,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                font_size,
+                w!("en-us"),
+            )?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format
+        };
+        Ok(Self {
+            write: write.clone(),
+            format,
+            font_size,
+            known: RefCell::default(),
+        })
+    }
+
+    fn get(&self, text: &str) -> Result<Tag> {
+        let mut known = self.known.borrow_mut();
+        if let Some(tag) = known.get(text) {
+            return Ok(tag.clone());
+        }
+        // Labels change with the memory of their program. Drop the old ones now and then.
+        if known.len() > 200 {
+            known.clear();
+        }
+        let letters: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: Windows copies the text; `metrics` is valid for the call.
+        let tag = unsafe {
+            let layout = self
+                .write
+                .CreateTextLayout(&letters, &self.format, 0.0, 0.0)?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            Tag {
+                layout,
+                size: [metrics.width, metrics.height],
+            }
+        };
+        known.insert(text.to_owned(), tag.clone());
+        Ok(tag)
     }
 }
 

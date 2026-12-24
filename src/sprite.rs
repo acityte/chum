@@ -25,6 +25,7 @@ pub struct Species {
 /// Four steps of one color, from dark to light.
 type Coat = [[u8; 3]; 4];
 
+/// Only the shark is blue, so the player never mistakes a fish for it.
 const BLUE: Coat = [
     [41, 78, 112],
     [58, 111, 150],
@@ -32,8 +33,7 @@ const BLUE: Coat = [
     [123, 188, 217],
 ];
 const SLATE: Coat = [[38, 54, 84], [56, 80, 118], [82, 112, 152], [122, 154, 188]];
-const COLORS: [Coat; 7] = [
-    BLUE,
+const COLORS: [Coat; 6] = [
     [[150, 62, 30], [204, 92, 36], [238, 130, 52], [252, 178, 92]],
     [
         [150, 104, 24],

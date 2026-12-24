@@ -174,7 +174,9 @@ impl Tank {
         for (a, one) in self.fish.iter().enumerate() {
             for (b, other) in self.fish.iter().enumerate().skip(a + 1) {
                 let [one_half, other_half] = [self.half(one.kind), self.half(other.kind)];
-                let across = one_half[0] + other_half[0] - (one.at[0] - other.at[0]).abs();
+                let widths = one_half[0].max(self.label_half(one))
+                    + other_half[0].max(self.label_half(other));
+                let across = widths - (one.at[0] - other.at[0]).abs();
                 let gap = one.at[1] - other.at[1];
                 let down = one_half[1] + other_half[1] + LABEL * self.scale - gap.abs();
                 if across > 0.0 && down > 0.0 {
@@ -185,6 +187,11 @@ impl Tank {
             }
         }
         pushes
+    }
+
+    /// About half the width of a label. The letters are 3 pixels of the drawing high.
+    fn label_half(&self, fish: &Fish) -> f32 {
+        (fish.label.chars().count() as f32 * 0.83 + 2.0) * self.scale
     }
 
     /// The highest and lowest place for the middle of a fish.
@@ -359,6 +366,27 @@ mod tests {
         tank.update(&[program(1, "Big", 9000), program(2, "Small", 1)]);
         swim(&mut tank, 60.0);
         assert!(tank.fish.iter().all(|fish| fish.at[0].is_finite()));
+    }
+
+    #[test]
+    fn labels_wider_than_their_fish_move_apart() {
+        let mut tank = tank();
+        tank.update(&[
+            program(1, "Windows Terminal Host", 30),
+            program(2, "Another long name", 40),
+        ]);
+        // Side by side: the fish do not touch, but the labels do.
+        for (fish, x) in tank.fish.iter_mut().zip([1200.0, 1320.0]) {
+            fish.at = [x, 700.0];
+            fish.lane = 700.0;
+            fish.velocity = [0.0, 0.0];
+            fish.bored = 100.0;
+        }
+        tank.fish[1].at[1] = 701.0;
+        tank.fish[1].side = tank.fish[0].side;
+        swim(&mut tank, 5.0);
+        let apart = (tank.fish[0].at[1] - tank.fish[1].at[1]).abs();
+        assert!(apart > 25.0, "{apart}");
     }
 
     #[test]
