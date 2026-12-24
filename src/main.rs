@@ -27,8 +27,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, INPUT, INPUT_MOUSE, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
-    SendInput, UnregisterHotKey, VK_ESCAPE, VK_F9, VK_Q,
+    GetAsyncKeyState, HOT_KEY_MODIFIERS, INPUT, INPUT_MOUSE, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    RegisterHotKey, SendInput, UnregisterHotKey, VK_ESCAPE, VK_F9, VK_Q,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -128,6 +128,9 @@ impl Game {
         // It swims in from the left edge, at the height of the mouse.
         let swim = Swim::new([-20.0, (mouse[1] - top) as f32]);
         // The first frame is ready before the window shows, so nothing flashes.
+        // Every frame needs a wait before it, or one more than planned sits in the queue
+        // and the shark lags behind the mouse.
+        stage.wait();
         stage.draw(&swim, None)?;
         // SAFETY: the window belongs to this thread.
         unsafe {
@@ -239,11 +242,20 @@ fn run(mut demo: Option<Demo>) -> Result<()> {
 
     let mut game = Some(Game::open(window, demo.is_none())?);
     WISH.set(None);
+    // Hide or quit, asked for with a key that is still down.
+    let mut on_release = None;
     loop {
         if !pump_messages() {
             wish(Wish::Quit);
         }
-        match WISH.take() {
+        let mut next = WISH.take().or(on_release.take());
+        // Windows sends a held key to whatever is in front. Stay until it is released,
+        // or the program below gets the rest of it.
+        if matches!(next, Some(Wish::Hide | Wish::Quit)) && game.is_some() && closing_key_is_down()
+        {
+            on_release = next.take();
+        }
+        match next {
             Some(Wish::Quit) => break,
             Some(Wish::Open) if game.is_none() => game = reopen(window),
             Some(Wish::Toggle) => {
@@ -276,11 +288,11 @@ fn run(mut demo: Option<Demo>) -> Result<()> {
             unsafe { WaitMessage()? };
             continue;
         };
-        if demo.is_none() && open.is_left(window) {
+        if demo.is_none() && on_release.is_none() && open.is_left(window) {
             wish(Wish::Hide);
             continue;
         }
-        if !open.stage.wait() {
+        if !open.stage.wait() && !open.stage.is_lost() {
             continue;
         }
         let seconds = open.pace.next();
@@ -429,6 +441,13 @@ extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -
         _ => return unsafe { DefWindowProcW(window, message, w, l) },
     }
     LRESULT(0)
+}
+
+fn closing_key_is_down() -> bool {
+    [VK_ESCAPE, VK_Q]
+        .into_iter()
+        // SAFETY: only reads the state of a key. The top bit means "down now".
+        .any(|key| unsafe { GetAsyncKeyState(key.0 as i32) } < 0)
 }
 
 fn mouse() -> [i32; 2] {

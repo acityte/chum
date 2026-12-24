@@ -69,6 +69,7 @@ pub struct Stage {
     _visual: IDCompositionVisual,
     _target: IDCompositionTarget,
     _composition: IDCompositionDevice,
+    device: ID3D11Device,
     size: [f32; 2],
     /// Screen pixels per pixel of the drawing.
     pub scale: f32,
@@ -195,6 +196,7 @@ impl Stage {
                 _visual: visual,
                 _target: target,
                 _composition: composition,
+                device,
                 size: [width as f32, height as f32],
                 scale,
             })
@@ -206,6 +208,13 @@ impl Stage {
     pub fn wait(&self) -> bool {
         // SAFETY: the handle is open for as long as `self` lives.
         unsafe { WaitForSingleObject(self.ready.0, 100) == WAIT_OBJECT_0 }
+    }
+
+    /// True when the graphics card was reset or unplugged. Windows may then stop asking
+    /// for frames, so drawing alone would not notice.
+    pub fn is_lost(&self) -> bool {
+        // SAFETY: the device is alive for as long as `self` lives.
+        unsafe { self.device.GetDeviceRemovedReason().is_err() }
     }
 
     /// Draws one frame and hands it to Windows. An error means the graphics card
