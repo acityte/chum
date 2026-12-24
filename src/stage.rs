@@ -16,8 +16,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE,
-    D2D1_SPRITE_OPTIONS_NONE, D2D1CreateDevice, ID2D1Bitmap1, ID2D1DeviceContext,
-    ID2D1DeviceContext3, ID2D1SolidColorBrush, ID2D1SpriteBatch,
+    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_SPRITE_OPTIONS_NONE, D2D1CreateDevice,
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1DeviceContext3, ID2D1SolidColorBrush, ID2D1SpriteBatch,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::{
@@ -47,6 +47,7 @@ use windows::core::{Interface, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::debris::Speck;
+use crate::ocean::Picture;
 use crate::pose::Pose;
 use crate::sprite::Sheet;
 
@@ -106,6 +107,8 @@ pub struct Stage {
     /// All drawings on one bitmap, and where each one is.
     drawings: ID2D1Bitmap1,
     sheet: Sheet,
+    /// The ocean behind everything. Without it the desktop shows.
+    ocean: Option<ID2D1Bitmap1>,
     /// The columns of everything that swims.
     strips: ID2D1SpriteBatch,
     brush: ID2D1SolidColorBrush,
@@ -188,7 +191,7 @@ impl Stage {
             context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
 
             let sheet = Sheet::new();
-            let drawings = load(&context, &sheet)?;
+            let drawings = load(&context, sheet.width, sheet.height, &sheet.pixels)?;
             let strips = context.CreateSpriteBatch()?;
             let brush = context.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
             let scale = (height as f32 / 288.0).round().max(2.0);
@@ -208,6 +211,7 @@ impl Stage {
                 context,
                 drawings,
                 sheet,
+                ocean: None,
                 strips,
                 brush,
                 huge,
@@ -239,6 +243,27 @@ impl Stage {
         unsafe { self.device.GetDeviceRemovedReason().is_err() }
     }
 
+    /// Takes over the latest picture of the ocean, or takes the ocean away.
+    pub fn show_ocean(&mut self, ocean: Option<&Picture>) -> Result<()> {
+        let Some(ocean) = ocean else {
+            self.ocean = None;
+            return Ok(());
+        };
+        // SAFETY: the picture has 4 bytes per dot and Windows copies it.
+        unsafe {
+            match &self.ocean {
+                Some(bitmap) => {
+                    bitmap.CopyFromMemory(None, ocean.pixels.as_ptr().cast(), ocean.width * 4)
+                }
+                None => {
+                    let picture = load(&self.context, ocean.width, ocean.height, &ocean.pixels)?;
+                    self.ocean = Some(picture);
+                    Ok(())
+                }
+            }
+        }
+    }
+
     /// Draws one frame and hands it to Windows. An error means the graphics card
     /// was reset or unplugged; the stage must be created again.
     pub fn draw(&self, scene: &Scene) -> Result<()> {
@@ -246,6 +271,23 @@ impl Stage {
         unsafe {
             self.context.BeginDraw();
             self.context.Clear(None);
+            // It stays still when the picture shakes, or the desktop would show at its edge.
+            if let Some(ocean) = &self.ocean {
+                let size = ocean.GetSize();
+                self.context.DrawBitmap(
+                    ocean,
+                    Some(&D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: size.width * self.scale,
+                        bottom: size.height * self.scale,
+                    }),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                    None,
+                );
+            }
             // Whole pixels, so that the drawings stay sharp.
             let [x, y] = scene.shake.map(f32::round);
             self.context.SetTransform(&Matrix3x2::translation(x, y));
@@ -565,15 +607,19 @@ unsafe fn create_device(adapter: Option<&IDXGIAdapter1>) -> Result<ID3D11Device>
     Ok(device.expect("Windows returned success"))
 }
 
-unsafe fn load(context: &ID2D1DeviceContext, sheet: &Sheet) -> Result<ID2D1Bitmap1> {
+/// `pixels` are in premultiplied BGRA.
+unsafe fn load(
+    context: &ID2D1DeviceContext,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+) -> Result<ID2D1Bitmap1> {
+    assert_eq!(pixels.len(), (width * height * 4) as usize);
     unsafe {
         context.CreateBitmap(
-            D2D_SIZE_U {
-                width: sheet.width,
-                height: sheet.height,
-            },
-            Some(sheet.pixels.as_ptr().cast()),
-            sheet.width * 4,
+            D2D_SIZE_U { width, height },
+            Some(pixels.as_ptr().cast()),
+            width * 4,
             &D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: FORMAT,
                 dpiX: 96.0,

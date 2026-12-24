@@ -6,6 +6,8 @@ use std::path::PathBuf;
 pub struct Settings {
     pub practice: bool,
     pub muted: bool,
+    /// The ocean covers the desktop.
+    pub ocean: bool,
 }
 
 impl Default for Settings {
@@ -14,6 +16,7 @@ impl Default for Settings {
         Self {
             practice: true,
             muted: false,
+            ocean: false,
         }
     }
 }
@@ -47,13 +50,15 @@ impl Settings {
             // Only the exact words close real programs.
             practice: !has("mode real"),
             muted: has("sound off"),
+            ocean: has("ocean on"),
         }
     }
 
     fn write(self) -> String {
         let mode = if self.practice { "practice" } else { "real" };
         let sound = if self.muted { "off" } else { "on" };
-        format!("mode {mode}\nsound {sound}\n")
+        let ocean = if self.ocean { "on" } else { "off" };
+        format!("mode {mode}\nsound {sound}\nocean {ocean}\n")
     }
 }
 
@@ -65,8 +70,14 @@ mod tests {
     fn what_is_written_is_read() {
         for practice in [true, false] {
             for muted in [true, false] {
-                let settings = Settings { practice, muted };
-                assert_eq!(Settings::read(&settings.write()), settings);
+                for ocean in [true, false] {
+                    let settings = Settings {
+                        practice,
+                        muted,
+                        ocean,
+                    };
+                    assert_eq!(Settings::read(&settings.write()), settings);
+                }
             }
         }
     }

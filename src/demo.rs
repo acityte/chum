@@ -4,6 +4,8 @@ use std::time::Instant;
 
 pub struct Demo {
     seconds: f32,
+    /// With the ocean behind it.
+    pub ocean: bool,
     clock: f32,
     frames: Vec<Instant>,
 }
@@ -20,20 +22,25 @@ impl Mode {
     /// Reads the arguments. No arguments means the real game.
     pub fn from_args(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
         const USAGE: &str =
-            "Usage: chum [--demo <1 to 600 seconds> | --only <full path of a program>]";
+            "Usage: chum [--demo <1 to 600 seconds> [ocean] | --only <full path of a program>]";
         match (args.next().as_deref(), args.next(), args.next()) {
             (None, _, _) => Ok(Self::Game(None)),
             (Some("--only"), Some(path), None) if path.contains(":\\") => {
                 Ok(Self::Game(Some(path.to_lowercase())))
             }
-            (Some("--demo"), Some(seconds), None) => match seconds.parse::<f32>() {
-                Ok(seconds) if (1.0..=600.0).contains(&seconds) => Ok(Self::Demo(Demo {
-                    seconds,
-                    clock: 0.0,
-                    frames: Vec::new(),
-                })),
-                _ => Err(USAGE.into()),
-            },
+            (Some("--demo"), Some(seconds), ocean)
+                if ocean.as_deref().is_none_or(|it| it == "ocean") =>
+            {
+                match seconds.parse::<f32>() {
+                    Ok(seconds) if (1.0..=600.0).contains(&seconds) => Ok(Self::Demo(Demo {
+                        seconds,
+                        ocean: ocean.is_some(),
+                        clock: 0.0,
+                        frames: Vec::new(),
+                    })),
+                    _ => Err(USAGE.into()),
+                }
+            }
             _ => Err(USAGE.into()),
         }
     }
@@ -110,6 +117,7 @@ mod tests {
     fn arguments() {
         assert!(matches!(read(&[]), Ok(Mode::Game(None))));
         assert!(matches!(read(&["--demo", "10"]), Ok(Mode::Demo(demo)) if demo.seconds == 10.0));
+        assert!(matches!(read(&["--demo", "9", "ocean"]), Ok(Mode::Demo(demo)) if demo.ocean));
         let only = read(&["--only", r"C:\Dummy.exe"]);
         assert!(matches!(only, Ok(Mode::Game(Some(path))) if path == r"c:\dummy.exe"));
         for bad in [

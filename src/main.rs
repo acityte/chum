@@ -1,7 +1,8 @@
 //! Chum: a shark over your desktop, and your open programs as fish.
 //!
 //! `chum` opens the game. `chum --demo 10` swims a fixed path for 10 seconds
-//! without taking the mouse or keyboard, then prints how smooth it was.
+//! without taking the mouse or keyboard, then prints how smooth it was. With `ocean` at
+//! the end it does the same in front of the ocean.
 //! `chum --only <path>` is for tests: only that program is shown and can be bitten.
 
 #![windows_subsystem = "windows"]
@@ -11,6 +12,7 @@ mod debris;
 mod demo;
 mod front;
 mod hunt;
+mod ocean;
 mod pace;
 mod pose;
 mod programs;
@@ -42,7 +44,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_MOUSE, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
-    SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_ESCAPE, VK_F9, VK_M, VK_P, VK_Q,
+    SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_ESCAPE, VK_F9, VK_M, VK_O, VK_P, VK_Q,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -62,6 +64,7 @@ use debris::Debris;
 use demo::{Demo, Mode};
 use front::{Beside, Place};
 use hunt::{Cue, Hunt};
+use ocean::Ocean;
 use pace::Pace;
 use pose::Pose;
 use programs::Id;
@@ -82,12 +85,14 @@ const HOTKEY_HIDE: i32 = 2;
 const HOTKEY_QUIT: i32 = 3;
 const HOTKEY_PRACTICE: i32 = 4;
 const HOTKEY_MUTE: i32 = 5;
+const HOTKEY_OCEAN: i32 = 6;
 /// Keys that work while the game is open.
-const KEYS: [(i32, VIRTUAL_KEY); 4] = [
+const KEYS: [(i32, VIRTUAL_KEY); 5] = [
     (HOTKEY_HIDE, VK_ESCAPE),
     (HOTKEY_QUIT, VK_Q),
     (HOTKEY_PRACTICE, VK_P),
     (HOTKEY_MUTE, VK_M),
+    (HOTKEY_OCEAN, VK_O),
 ];
 
 /// Shown while the player is in another program.
@@ -111,6 +116,8 @@ enum Wish {
     Practice,
     /// Sound on or off.
     Mute,
+    /// The ocean on or off.
+    Ocean,
     /// The screens changed.
     Rebuild,
     /// Show the menu of the icon next to the clock.
@@ -184,6 +191,8 @@ struct Game {
     /// What came of the bite in the fish that is in the mouth.
     verdict: Option<News>,
     debris: Debris,
+    /// The water in front of the desktop. It is gone when it ran off.
+    ocean: Option<Ocean>,
     /// A window with a question for the user.
     question: Option<(HWND, Id)>,
     /// Fish that have to come up again when the mouth is free, and if they hide.
@@ -264,6 +273,11 @@ impl Game {
             .map_or(1, |time| time.as_nanos() as u64);
         let tank = Tank::new(sprite::species(), stage.size, stage.scale, seed);
         let debris = Debris::new(stage.scale, seed);
+        let ocean = session
+            .borrow()
+            .settings
+            .ocean
+            .then(|| Ocean::new(stage.size, stage.scale));
         let water = if demo {
             Water::demo()
         } else if session.borrow().settings.practice {
@@ -292,6 +306,7 @@ impl Game {
             goal: None,
             verdict: None,
             debris,
+            ocean,
             question: None,
             sick: Vec::new(),
             belly: 0.0,
@@ -403,6 +418,23 @@ impl Game {
             session.settings.muted
         };
         self.say(if muted { "Sound off" } else { "Sound on" });
+    }
+
+    /// The water rises, or runs off.
+    fn toggle_ocean(&mut self) {
+        let on = {
+            let mut session = self.session.borrow_mut();
+            session.settings.ocean = !session.settings.ocean;
+            session.save();
+            session.settings.ocean
+        };
+        if on && self.ocean.is_none() {
+            self.ocean = Some(Ocean::new(self.stage.size, self.stage.scale));
+        }
+        if let Some(ocean) = &mut self.ocean {
+            ocean.rises = on;
+        }
+        self.play(Sound::Whoosh, 0.7, 1.0);
     }
 
     fn say(&mut self, text: &'static str) {
@@ -589,6 +621,15 @@ impl Game {
         self.tank
             .step(own_seconds.min(seconds), self.swim.mouth, self.swim.angle);
         self.debris.step(seconds);
+        if let Some(ocean) = &mut self.ocean {
+            if let Some(picture) = ocean.step(seconds) {
+                self.stage.show_ocean(Some(picture))?;
+            }
+            if ocean.is_dry() {
+                self.ocean = None;
+                self.stage.show_ocean(None)?;
+            }
+        }
         self.belly += (self.tank.belly() - self.belly) * swim::ease(9.0, seconds);
         self.shake *= (-9.0 * seconds).exp();
         let time = self.opened.elapsed().as_secs_f32();
@@ -675,6 +716,12 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
             Settings {
                 practice: false,
                 muted: false,
+                ocean: false,
+            }
+        } else if let Some(demo) = &demo {
+            Settings {
+                ocean: demo.ocean,
+                ..Default::default()
             }
         } else {
             Settings::load()
@@ -715,9 +762,9 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
             .is_ok()
         };
     let hint = if has_hotkey {
-        "Click bite  |  P practice or real  |  M mute  |  Esc hide  |  Ctrl+Shift+F9 show  |  Q quit"
+        "Click bite  |  P practice or real  |  O ocean  |  M mute  |  Esc hide  |  Ctrl+Shift+F9 show  |  Q quit"
     } else {
-        "Click bite  |  P practice or real  |  M mute  |  Esc hide  |  icon by the clock to show  |  Q quit"
+        "Click bite  |  P practice or real  |  O ocean  |  M mute  |  Esc hide  |  icon by the clock to show  |  Q quit"
     };
 
     // SAFETY: the text is valid for the call.
@@ -788,6 +835,11 @@ fn run(mut demo: Option<Demo>, only: Option<String>) -> Result<()> {
             Some(Wish::Mute) if demo.is_none() => {
                 if let Some(open) = &mut game {
                     open.toggle_sound();
+                }
+            }
+            Some(Wish::Ocean) if demo.is_none() => {
+                if let Some(open) = &mut game {
+                    open.toggle_ocean();
                 }
             }
             Some(Wish::Rebuild) if demo.is_none() => {
@@ -995,6 +1047,7 @@ extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -
         WM_HOTKEY if w.0 as i32 == HOTKEY_QUIT => wish(Wish::Quit),
         WM_HOTKEY if w.0 as i32 == HOTKEY_PRACTICE => wish(Wish::Practice),
         WM_HOTKEY if w.0 as i32 == HOTKEY_MUTE => wish(Wish::Mute),
+        WM_HOTKEY if w.0 as i32 == HOTKEY_OCEAN => wish(Wish::Ocean),
         // Typed after the menu of the icon closed, and not meant for a hidden game.
         // SAFETY: only reads.
         WM_KEYDOWN if !unsafe { IsWindowVisible(window) }.as_bool() => {}
@@ -1004,6 +1057,7 @@ extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -
         WM_KEYDOWN if l.0 >> 30 & 1 == 1 => {}
         WM_KEYDOWN if w.0 == VK_P.0 as usize => wish(Wish::Practice),
         WM_KEYDOWN if w.0 == VK_M.0 as usize => wish(Wish::Mute),
+        WM_KEYDOWN if w.0 == VK_O.0 as usize => wish(Wish::Ocean),
         // A click that only comes back to the game does not bite.
         WM_MOUSEACTIVATE if AWAY.get() => return LRESULT(MA_ACTIVATEANDEAT as isize),
         // The second half of a double click would undo the first.

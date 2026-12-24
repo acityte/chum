@@ -10,6 +10,7 @@ The recording shows practice mode, which uses made-up programs.
 
 - Six kinds of fish, from a minnow (under 100 MB) to a whale (2 GB and more)
 - Practice mode, which closes nothing and is on at the first start
+- An ocean that floods the desktop, for a scene without the windows behind it
 - A polite close first: programs can ask to save, and nothing is forced without a warning
 - A list of programs that can never be eaten, such as Windows, antivirus and anti-cheat software
 - One file, with no installer, no account and no internet connection
@@ -30,6 +31,7 @@ Move the mouse to swim and click a fish to bite it. Chum plays on the screen tha
 | --- | --- |
 | Left click | Bite |
 | `P` | Switch between practice and real programs |
+| `O` | Ocean on or off |
 | `M` | Sound on or off |
 | `Esc` | Hide Chum |
 | `Ctrl+Shift+F9` | Show or hide Chum |
@@ -66,7 +68,7 @@ Measured on a laptop with an RTX 4070 and a 2560 x 1440 screen at 260 Hz.
 
 ## Privacy
 
-Chum reads the names, windows and memory use of open programs to draw the fish. Nothing leaves the PC. Only the mode and the sound setting are saved, in `%LOCALAPPDATA%\Chum\settings.txt`.
+Chum reads the names, windows and memory use of open programs to draw the fish. Nothing leaves the PC. Only the mode, the sound setting and the ocean setting are saved, in `%LOCALAPPDATA%\Chum\settings.txt`.
 
 ## Building from source
 
